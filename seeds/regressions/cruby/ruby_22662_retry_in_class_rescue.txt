@@ -1,0 +1,1 @@
+begin; raise; rescue; class << (begin; rescue; retry; end); end; end

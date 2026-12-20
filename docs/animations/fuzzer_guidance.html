@@ -1,0 +1,736 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>fuzzer_guidance — TUI</title>
+<style>
+  :root {
+    --bg: #0c0e0d;
+    --panel: #101311;
+    --bar: #141816;
+    --border: #2c3630;
+    --border-hi: #48594f;
+    --text: #d6ddd8;
+    --muted: #728076;
+    --green: #5fd38d;
+    --amber: #e5b567;
+    --cyan: #6cb6c2;
+    --rose: #e06c75;
+    --violet: #b794f4;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: "JetBrains Mono", "SF Mono", "Fira Code", ui-monospace, Menlo, Consolas, monospace;
+    padding: 8px;
+    font-size: 13px;
+  }
+
+  .tui-shell {
+    max-width: 980px;
+    margin: 0 auto;
+    border: 1px solid var(--border-hi);
+    background: var(--panel);
+  }
+
+  /* Top TUI tab bar */
+  .tui-tabs {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    background: var(--bar);
+    border-bottom: 1px solid var(--border);
+    padding: 0 8px;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .tab-list {
+    display: flex;
+    gap: 2px;
+    flex-wrap: wrap;
+  }
+  button.tab {
+    background: transparent;
+    border: 0;
+    border-bottom: 2px solid transparent;
+    color: var(--muted);
+    padding: 8px 12px;
+    cursor: pointer;
+    font-family: inherit;
+    font-size: 12.5px;
+    font-weight: 600;
+  }
+  button.tab .num { color: var(--border-hi); margin-right: 5px; }
+  button.tab:hover { color: var(--text); background: #191f1c; }
+  button.tab.active {
+    color: #0c0e0d;
+    background: var(--green);
+    border-bottom-color: var(--green);
+  }
+  button.tab.active .num { color: #0c0e0d; }
+  .tab-status {
+    font-size: 11.5px;
+    color: var(--muted);
+    padding: 4px 6px;
+  }
+
+  canvas {
+    width: 100%;
+    height: auto;
+    display: block;
+    background: #0a0c0b;
+  }
+
+  /* Bottom TUI keybind bar */
+  .keybar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 6px 12px;
+    border-top: 1px solid var(--border);
+    background: var(--bar);
+    gap: 10px;
+    flex-wrap: wrap;
+    font-size: 12px;
+  }
+  .keys { display: flex; gap: 12px; flex-wrap: wrap; align-items: center; }
+  button.kbtn {
+    background: transparent;
+    border: 0;
+    color: var(--muted);
+    font-family: inherit;
+    font-size: 12px;
+    cursor: pointer;
+    padding: 2px 4px;
+  }
+  button.kbtn .k {
+    color: var(--green);
+    font-weight: 700;
+    margin-right: 4px;
+  }
+  button.kbtn:hover { color: var(--text); background: #1d2420; }
+  .hint { color: var(--muted); font-size: 11.5px; }
+</style>
+</head>
+<body>
+  <div class="tui-shell">
+    <div class="tui-tabs">
+      <div class="tab-list">
+        <button class="tab active" data-act="0"><span class="num">[1]</span>ladder: brute vs coverage</button>
+        <button class="tab" data-act="1"><span class="num">[2]</span>cmplog: operand hook</button>
+        <button class="tab" data-act="2"><span class="num">[3]</span>ijon: maze state</button>
+      </div>
+      <div class="tab-status" id="tabStatus">RUNNING &middot; 1x</div>
+    </div>
+
+    <canvas id="stage" width="980" height="530"></canvas>
+
+    <div class="keybar">
+      <div class="keys">
+        <button class="kbtn" id="btnPlay"><span class="k">[space]</span><span id="playLbl">pause</span></button>
+        <button class="kbtn" id="btnReset"><span class="k">[r]</span>restart</button>
+        <button class="kbtn" id="btnSpeed"><span class="k">[s]</span><span id="speedLbl">speed:1x</span></button>
+      </div>
+      <div class="hint"><span style="color:var(--green)">[1/2/3]</span> switch view</div>
+    </div>
+  </div>
+
+<script>
+const canvas = document.getElementById('stage');
+const ctx = canvas.getContext('2d');
+const W = canvas.width, H = canvas.height;
+const MONO = '"JetBrains Mono", "SF Mono", "Fira Code", ui-monospace, Menlo, monospace';
+
+const COLORS = {
+  bg: '#0a0c0b',
+  card: '#0f1311',
+  inner: '#0b0e0c',
+  border: '#2c3630',
+  borderHi: '#48594f',
+  text: '#d6ddd8',
+  muted: '#728076',
+  green: '#5fd38d',
+  cyan: '#6cb6c2',
+  amber: '#e5b567',
+  rose: '#e06c75',
+  violet: '#b794f4'
+};
+
+let act = 0;
+let playing = true;
+let speed = 1;
+
+// --- TUI drawing primitives ---
+function rect(x, y, w, h, fill, stroke, lw = 1) {
+  const rx = Math.round(x) + 0.5, ry = Math.round(y) + 0.5;
+  const rw = Math.round(w), rh = Math.round(h);
+  if (fill) { ctx.fillStyle = fill; ctx.fillRect(x, y, w, h); }
+  if (stroke) {
+    ctx.strokeStyle = stroke;
+    ctx.lineWidth = lw;
+    ctx.strokeRect(rx, ry, rw, rh);
+  }
+}
+
+function drawText(txt, x, y, color, size = 13, weight = '500', align = 'left') {
+  ctx.save();
+  ctx.font = `${weight} ${size}px ${MONO}`;
+  ctx.textAlign = align;
+  ctx.fillStyle = color;
+  ctx.fillText(txt, x, y);
+  ctx.restore();
+}
+
+// Ratatui/btop-style bordered box with title embedded in the top border line
+function tuiBox(x, y, w, h, title, rightLabel, borderCol = COLORS.border, titleCol = COLORS.green, rightCol = COLORS.muted) {
+  rect(x, y, w, h, COLORS.card, borderCol, 1);
+
+  ctx.save();
+  ctx.font = `700 12.5px ${MONO}`;
+  if (title) {
+    const label = ` ${title} `;
+    const tw = ctx.measureText(label).width;
+    ctx.fillStyle = COLORS.bg;
+    ctx.fillRect(x + 12, y - 8, tw, 16);
+    ctx.fillStyle = titleCol;
+    ctx.textAlign = 'left';
+    ctx.fillText(label, x + 12, y + 4);
+  }
+  if (rightLabel) {
+    ctx.font = `600 12px ${MONO}`;
+    const rlabel = ` ${rightLabel} `;
+    const rw = ctx.measureText(rlabel).width;
+    ctx.fillStyle = COLORS.bg;
+    ctx.fillRect(x + w - 12 - rw, y - 8, rw, 16);
+    ctx.fillStyle = rightCol;
+    ctx.textAlign = 'right';
+    ctx.fillText(rlabel, x + w - 12, y + 4);
+  }
+  ctx.restore();
+}
+
+// ============================================================================
+// ACT 1: THE LADDER (Brute Force vs Coverage-Guided)
+// ============================================================================
+const LADDER_CODE = [
+  'def parse(s)',
+  '  return unless s[0] == "R"',
+  '  return unless s[1] == "U"',
+  '  return unless s[2] == "B"',
+  '  return unless s[3] == "Y"',
+  '  return unless s[4] == "!"',
+  '  raise "CRASH: Bug found!"',
+  'end'
+];
+const TARGET_WORD = 'RUBY!';
+const RAND_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ!?0123456789';
+
+function randomStr(n) {
+  let s = '';
+  for (let i = 0; i < n; i++) s += RAND_CHARS[Math.floor(Math.random() * RAND_CHARS.length)];
+  return s;
+}
+
+let act1 = {};
+function resetAct1() {
+  act1 = {
+    bfExecs: 0,
+    bfInput: 'XQ7A?',
+    bfLine: 1,
+    bfFlash: 0,
+    cgExecs: 0,
+    cgStage: 0,
+    cgInput: 'K9M2Q',
+    cgCursorLine: 1,
+    cgFoundCrash: false,
+    cgPulse: 0,
+    tickAcc: 0
+  };
+}
+
+function stepAct1(dt) {
+  act1.tickAcc += dt * speed;
+  act1.bfFlash = Math.max(0, act1.bfFlash - dt * 3);
+  act1.cgPulse = Math.max(0, act1.cgPulse - dt * 2.5);
+
+  while (act1.tickAcc >= 0.08) {
+    act1.tickAcc -= 0.08;
+    act1.bfExecs += 137;
+    const s = randomStr(5);
+    act1.bfInput = s;
+    let bfMatch = 0;
+    while (bfMatch < 5 && s[bfMatch] === TARGET_WORD[bfMatch]) bfMatch++;
+    act1.bfLine = bfMatch + 1;
+    act1.bfFlash = 1;
+
+    if (!act1.cgFoundCrash) {
+      act1.cgExecs += 14;
+      const prefix = TARGET_WORD.slice(0, act1.cgStage);
+      const hit = Math.random() < 0.095;
+      const nextCh = hit ? TARGET_WORD[act1.cgStage] : RAND_CHARS[Math.floor(Math.random() * RAND_CHARS.length)];
+      const rest = randomStr(5 - act1.cgStage - 1);
+      act1.cgInput = prefix + nextCh + rest;
+      act1.cgCursorLine = act1.cgStage + 1;
+
+      if (nextCh === TARGET_WORD[act1.cgStage]) {
+        act1.cgStage++;
+        act1.cgCursorLine = act1.cgStage + 1;
+        act1.cgPulse = 1;
+        if (act1.cgStage === 5) {
+          act1.cgFoundCrash = true;
+          act1.cgCursorLine = 6;
+        }
+      }
+    }
+  }
+}
+
+function drawLadderPanel(x, y, w, h, title, accent, execs, inputStr, greenUpTo, cursorLine, crashed, pulse) {
+  tuiBox(x, y, w, h, title, `execs:${execs.toLocaleString()}`, crashed ? COLORS.rose : COLORS.borderHi, accent, crashed ? COLORS.rose : COLORS.muted);
+
+  // Input sub-bar
+  rect(x + 16, y + 24, w - 32, 42, COLORS.inner, COLORS.border, 1);
+  drawText('input =', x + 28, y + 50, COLORS.muted, 13, '500');
+  let cx = x + 102;
+  drawText('"', cx, y + 50, COLORS.muted, 16, '700');
+  cx += 13;
+  for (let i = 0; i < inputStr.length; i++) {
+    const ch = inputStr[i];
+    const matched = i < greenUpTo;
+    if (matched) {
+      rect(cx - 4, y + 31, 20, 28, 'rgba(95, 211, 141, 0.20)', COLORS.green, 1);
+    }
+    drawText(ch, cx + 6, y + 50, matched ? COLORS.green : COLORS.amber, 16, '700', 'center');
+    cx += 23;
+  }
+  drawText('"', cx - 2, y + 50, COLORS.muted, 16, '700');
+
+  // Code lines
+  const codeY = y + 104;
+  const lineH = 44;
+  LADDER_CODE.forEach((line, idx) => {
+    const ly = codeY + idx * lineH;
+    const isHit = idx >= 1 && idx <= greenUpTo;
+    const isCrashLine = idx === 6 && crashed;
+    const isCursor = idx === cursorLine;
+
+    if (isCrashLine) {
+      rect(x + 16, ly - 22, w - 32, 32, 'rgba(224, 108, 117, 0.22)', COLORS.rose, 1);
+    } else if (isHit) {
+      const alpha = isCursor ? 0.22 + pulse * 0.16 : 0.12;
+      rect(x + 16, ly - 22, w - 32, 32, `rgba(95, 211, 141, ${alpha})`, 'rgba(95, 211, 141, 0.45)', 1);
+    } else if (isCursor) {
+      rect(x + 16, ly - 22, w - 32, 32, 'rgba(229, 181, 103, 0.12)', 'rgba(229, 181, 103, 0.45)', 1);
+    }
+
+    // Line number + cursor glyph
+    const ln = String(idx + 1).padStart(2, ' ');
+    drawText(ln, x + 24, ly, '#46544b', 12, '500');
+    if (isCursor) {
+      drawText('>', x + 46, ly, isCrashLine ? COLORS.rose : (isHit ? COLORS.green : COLORS.amber), 13.5, '700');
+    }
+
+    const col = isCrashLine ? COLORS.rose : (isHit ? COLORS.green : (idx === 0 || idx === 7 ? COLORS.muted : COLORS.text));
+    drawText(line, x + 62, ly, col, 13.5, isCrashLine ? '700' : '500');
+  });
+}
+
+function drawAct1() {
+  drawLadderPanel(20, 26, 460, 482, 'brute-force (no feedback)', COLORS.rose, act1.bfExecs, act1.bfInput, act1.bfLine - 1, act1.bfLine, false, act1.bfFlash);
+  drawLadderPanel(500, 26, 460, 482, 'coverage-guided', COLORS.green, act1.cgExecs, act1.cgInput, act1.cgStage, act1.cgCursorLine, act1.cgFoundCrash, act1.cgPulse);
+}
+
+// ============================================================================
+// ACT 2: MAGIC BYTES — Coverage Wall vs CmpLog
+// ============================================================================
+const MAGIC = 'RUBYFUZZ';
+const ACT2_ALPHA = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
+function randAlpha(n) {
+  let s = '';
+  for (let i = 0; i < n; i++) s += ACT2_ALPHA[Math.floor(Math.random() * ACT2_ALPHA.length)];
+  return s;
+}
+
+let act2 = {};
+function resetAct2() {
+  act2 = {
+    covExecs: 0,
+    covInput: 'X7K9Q2M4',
+    cmpExecs: 0,
+    cmpInput: 'A1C9E2B4',
+    capturedLhs: 'Q4J8V1P9',
+    cmpPhase: 0,
+    phaseT: 0,
+    probeAcc: 0,
+    spliceAcc: 0,
+    spliceTry: 0,
+    snapIdx: 0
+  };
+}
+
+function stepAct2(dt) {
+  act2.phaseT += dt * speed;
+  act2.covExecs += Math.floor(dt * speed * 1800);
+  if (Math.random() < 0.4) act2.covInput = randAlpha(8);
+
+  if (act2.cmpPhase === 0) {
+    act2.probeAcc += dt * speed;
+    while (act2.probeAcc >= 0.042 && act2.cmpExecs < 42) {
+      act2.probeAcc -= 0.042;
+      act2.cmpExecs++;
+      act2.cmpInput = (act2.cmpExecs === 42) ? act2.capturedLhs : randAlpha(8);
+    }
+    if (act2.cmpExecs >= 42) {
+      act2.cmpPhase = 1;
+      act2.phaseT = 0;
+    }
+  } else if (act2.cmpPhase === 1 && act2.phaseT > 1.6) {
+    act2.cmpPhase = 2;
+    act2.phaseT = 0;
+    act2.spliceAcc = 0;
+    act2.spliceTry = 0;
+  } else if (act2.cmpPhase === 2) {
+    act2.spliceAcc += dt * speed;
+    while (act2.spliceAcc >= 0.085 && act2.snapIdx < 8) {
+      act2.spliceAcc -= 0.085;
+      act2.cmpExecs++;
+      act2.spliceTry++;
+      if (act2.spliceTry >= 3) {
+        act2.snapIdx++;
+        act2.spliceTry = 0;
+        act2.cmpInput = MAGIC.slice(0, act2.snapIdx) + act2.capturedLhs.slice(act2.snapIdx);
+      } else {
+        const trialChar = ACT2_ALPHA[Math.floor(Math.random() * ACT2_ALPHA.length)];
+        act2.cmpInput = MAGIC.slice(0, act2.snapIdx) + trialChar + act2.capturedLhs.slice(act2.snapIdx + 1);
+      }
+    }
+    if (act2.snapIdx >= 8) {
+      act2.cmpPhase = 3;
+      act2.phaseT = 0;
+    }
+  }
+}
+
+function drawAct2() {
+  // Shared target snippet box
+  tuiBox(20, 22, W - 40, 68, 'target.rb', '2 edges total (true / false)', COLORS.borderHi, COLORS.cyan, COLORS.muted);
+  drawText('if header == "RUBYFUZZ"   # single comparison hides 64 bits behind 2 edges', 38, 52, COLORS.cyan, 13.5, '600');
+  drawText('  trigger_parser_bug()', 38, 74, COLORS.rose, 13.5, '600');
+
+  // Left: Coverage only
+  tuiBox(20, 114, 460, 394, 'coverage-only (blind to ==)', `execs:${act2.covExecs.toLocaleString()}`, COLORS.borderHi, COLORS.rose, COLORS.muted);
+
+  for (let i = 0; i < 8; i++) {
+    const bx = 46 + i * 51;
+    rect(bx, 166, 42, 50, COLORS.inner, COLORS.border, 1);
+    drawText(act2.covInput[i], bx + 21, 198, COLORS.amber, 20, '700', 'center');
+  }
+  drawText('!= "RUBYFUZZ"  ->  always FALSE edge', 250, 254, COLORS.rose, 13, '600', 'center');
+
+  // ASCII-style flat coverage bar
+  tuiBox(46, 294, 408, 74, 'coverage map', '1/2 edges', COLORS.border, COLORS.muted, COLORS.rose);
+  drawText('[#...................]  flatlined (0 gradient)', 64, 336, COLORS.muted, 12.5, '500');
+  drawText('expected brute force: 2^64 guesses', 250, 428, COLORS.muted, 12.5, '500', 'center');
+
+  // Right: Coverage + CmpLog
+  const cracked = act2.cmpPhase === 3;
+  tuiBox(500, 114, 460, 394, 'coverage + cmplog', `execs:${act2.cmpExecs}`, cracked ? COLORS.green : COLORS.cyan, COLORS.cyan, COLORS.green);
+
+  for (let i = 0; i < 8; i++) {
+    const bx = 526 + i * 51;
+    const matched = i < act2.snapIdx;
+    rect(bx, 166, 42, 50, matched ? 'rgba(95, 211, 141, 0.20)' : COLORS.inner, matched ? COLORS.green : COLORS.border, 1);
+    drawText(act2.cmpInput[i], bx + 21, 198, matched ? COLORS.green : COLORS.amber, 20, '700', 'center');
+  }
+
+  tuiBox(526, 254, 408, 126, 'cmplog shm table', act2.cmpPhase >= 1 ? 'HIT' : 'LOG', act2.cmpPhase >= 1 ? COLORS.cyan : COLORS.border, COLORS.cyan, act2.cmpPhase >= 1 ? COLORS.green : COLORS.muted);
+  if (act2.cmpPhase === 0) {
+    drawText(`probing inputs (${act2.cmpExecs}/42)...`, 542, 294, COLORS.muted, 12.5, '500');
+    drawText(`current LHS : "${act2.cmpInput}"`, 542, 322, COLORS.amber, 12.5, '600');
+    drawText('hook        : String#==', 542, 348, COLORS.muted, 12.5, '500');
+  } else {
+    drawText(`LHS (input) : "${act2.capturedLhs}"`, 542, 294, COLORS.amber, 12.5, '600');
+    drawText('RHS (target): "RUBYFUZZ"  <-- captured', 542, 322, COLORS.green, 12.5, '700');
+    const actionTxt = cracked
+      ? 'action      : branch flipped -> CRASH!'
+      : (act2.cmpPhase === 1
+          ? 'action      : map LHS -> offsets 0..7'
+          : `action      : splice byte ${act2.snapIdx} (${act2.cmpExecs}/66)`);
+    drawText(actionTxt, 542, 350, cracked ? COLORS.green : COLORS.cyan, 12.5, '600');
+  }
+
+  if (cracked) {
+    rect(526, 408, 408, 52, 'rgba(95, 211, 141, 0.16)', COLORS.green, 1);
+    drawText(`[CRACKED] ${act2.cmpExecs} execs (vs 2^64 brute force)`, 730, 439, COLORS.green, 13.5, '700', 'center');
+  }
+}
+
+// ============================================================================
+// ACT 3: THE MAZE — Coverage vs IJON State Feedback
+// ============================================================================
+const MAZE2 = [
+  '###########',
+  '#S..#.....#',
+  '###.#.###.#',
+  '#...#...#.#',
+  '#.###.###.#',
+  '#.....#...#',
+  '#.#####.#.#',
+  '#.......#.#',
+  '#.#######.#',
+  '#........G#',
+  '###########'
+];
+const SOL_PATH = [
+  [1,1],[2,1],[3,1],[3,2],[3,3],[2,3],[1,3],[1,4],[1,5],[1,6],[1,7],[2,7],[3,7],
+  [4,7],[5,7],[6,7],[7,7],[7,6],[7,5],[8,5],[9,5],[9,6],[9,7],[9,8],[9,9]
+];
+
+const MAZE_CODE_COV = [
+  'input.each_char do |c|',
+  '  case c',
+  "  when 'N' then y -= 1",
+  "  when 'S' then y += 1",
+  "  when 'E' then x += 1",
+  "  when 'W' then x -= 1",
+  '  end',
+  '  raise "GOAL!" if maze[y][x] == "G"',
+  'end'
+];
+
+const MAZE_CODE_IJON = [
+  'input.each_char do |c|',
+  '  case c',
+  "  when 'N' then y -= 1",
+  "  when 'S' then y += 1",
+  "  when 'E' then x += 1",
+  "  when 'W' then x -= 1",
+  '  end',
+  '  FuzzKit.ijon_set(x, y)',
+  '  raise "GOAL!" if maze[y][x] == "G"',
+  'end'
+];
+
+function dirFromDelta(dx, dy) {
+  if (dy < 0) return 'N';
+  if (dy > 0) return 'S';
+  if (dx > 0) return 'E';
+  return 'W';
+}
+
+let act3 = {};
+function resetAct3() {
+  act3 = {
+    covExecs: 0,
+    covPos: [1, 1],
+    covVisited: new Set(['1,1']),
+    covDir: null,
+    covHitDirs: new Set(),
+    ijonExecs: 0,
+    ijonIdx: 0,
+    ijonVisited: new Set(['1,1']),
+    ijonDir: null,
+    ijonHitDirs: new Set(),
+    ijonPulse: 0,
+    acc: 0
+  };
+}
+
+function stepAct3(dt) {
+  act3.acc += dt * speed;
+  act3.ijonPulse = Math.max(0, act3.ijonPulse - dt * 3.5);
+  while (act3.acc >= 0.16) {
+    act3.acc -= 0.16;
+    act3.covExecs += 120;
+    const dirs = [[1,0],[-1,0],[0,1],[0,-1]];
+    const [cx, cy] = act3.covPos;
+    const valid = dirs.map(([dx,dy]) => [cx+dx, cy+dy]).filter(([nx,ny]) => MAZE2[ny][nx] !== '#');
+    const pick = valid[Math.floor(Math.random() * valid.length)];
+    if (pick[1] <= 5) {
+      act3.covDir = dirFromDelta(pick[0] - cx, pick[1] - cy);
+      act3.covHitDirs.add(act3.covDir);
+      act3.covPos = pick;
+      act3.covVisited.add(`${pick[0]},${pick[1]}`);
+    } else {
+      const d = ['N','S','E','W'][Math.floor(Math.random() * 4)];
+      act3.covDir = d;
+      act3.covHitDirs.add(d);
+    }
+
+    if (act3.ijonIdx < SOL_PATH.length - 1) {
+      act3.ijonExecs += 28;
+      const [px, py] = SOL_PATH[act3.ijonIdx];
+      act3.ijonIdx++;
+      const [ix, iy] = SOL_PATH[act3.ijonIdx];
+      act3.ijonDir = dirFromDelta(ix - px, iy - py);
+      act3.ijonHitDirs.add(act3.ijonDir);
+      act3.ijonVisited.add(`${ix},${iy}`);
+      act3.ijonPulse = 1;
+    }
+  }
+}
+
+function drawMaze(ox, oy, cell, visited, curPos, isIjon) {
+  const [cx, cy] = curPos;
+  rect(ox - 4, oy - 4, MAZE2[0].length * cell + 8, MAZE2.length * cell + 8, COLORS.inner, COLORS.border, 1);
+
+  for (let y = 0; y < MAZE2.length; y++) {
+    for (let x = 0; x < MAZE2[y].length; x++) {
+      const ch = MAZE2[y][x];
+      const px = ox + x * cell, py = oy + y * cell;
+      if (ch === '#') {
+        rect(px + 1, py + 1, cell - 2, cell - 2, '#1d2420');
+      } else {
+        const key = `${x},${y}`;
+        const isCur = (x === cx && y === cy);
+        if (isCur) {
+          rect(px + 1, py + 1, cell - 2, cell - 2, isIjon ? COLORS.green : COLORS.amber);
+          drawText('@', px + cell/2, py + cell/2 + 4.5, '#0c0e0d', 13, '700', 'center');
+        } else if (ch === 'G') {
+          rect(px + 1, py + 1, cell - 2, cell - 2, 'rgba(224, 108, 117, 0.24)', COLORS.rose, 1);
+          drawText('G', px + cell/2, py + cell/2 + 4.5, COLORS.rose, 12, '700', 'center');
+        } else if (ch === 'S') {
+          drawText('S', px + cell/2, py + cell/2 + 4.5, COLORS.cyan, 12, '700', 'center');
+        } else if (visited.has(key)) {
+          rect(px + 1, py + 1, cell - 2, cell - 2, isIjon ? 'rgba(95, 211, 141, 0.16)' : 'rgba(229, 181, 103, 0.14)');
+          drawText('·', px + cell/2, py + cell/2 + 4, isIjon ? COLORS.green : COLORS.amber, 14, '700', 'center');
+        }
+      }
+    }
+  }
+}
+
+function drawMazeCode(x, y, w, h, lines, activeDir, hitDirs, isIjon, ijonPos, ijonPulse, solved) {
+  tuiBox(x, y, w, h, 'maze_loop.rb', isIjon ? 'ijon:ON' : 'ijon:OFF', COLORS.border, COLORS.muted, isIjon ? COLORS.violet : COLORS.muted);
+  const dirToIdx = { N: 2, S: 3, E: 4, W: 5 };
+  const activeIdx = activeDir ? dirToIdx[activeDir] : -1;
+  const lineH = isIjon ? 17.5 : 19;
+  const startY = y + (isIjon ? 22 : 24);
+
+  lines.forEach((line, idx) => {
+    const ly = startY + idx * lineH;
+    const isDirLine = idx >= 2 && idx <= 5;
+    const dirChar = isDirLine ? ['N', 'S', 'E', 'W'][idx - 2] : null;
+    const isHit = (isDirLine && hitDirs.has(dirChar)) || (!isDirLine && idx <= 6);
+    const isActive = idx === activeIdx;
+    const isIjonLine = isIjon && idx === 7;
+    const isGoalLine = (isIjon && idx === 8) || (!isIjon && idx === 7);
+
+    if (isGoalLine && solved) {
+      rect(x + 8, ly - 12, w - 16, 16, 'rgba(224, 108, 117, 0.24)', COLORS.rose, 1);
+    } else if (isIjonLine) {
+      const a = 0.14 + ijonPulse * 0.22;
+      rect(x + 8, ly - 12, w - 16, 16, `rgba(183, 148, 244, ${a})`, 'rgba(183, 148, 244, 0.55)', 1);
+    } else if (isActive) {
+      rect(x + 8, ly - 12, w - 16, 16, 'rgba(95, 211, 141, 0.20)', 'rgba(95, 211, 141, 0.55)', 1);
+    } else if (isDirLine && isHit) {
+      rect(x + 8, ly - 12, w - 16, 16, 'rgba(95, 211, 141, 0.08)');
+    }
+
+    if (isActive || (isGoalLine && solved)) {
+      drawText('>', x + 12, ly, (isGoalLine && solved) ? COLORS.rose : COLORS.green, 11.5, '700');
+    }
+
+    let col = COLORS.muted;
+    if (isGoalLine && solved) col = COLORS.rose;
+    else if (isIjonLine) col = COLORS.violet;
+    else if (isDirLine && isHit) col = COLORS.green;
+    else if (isGoalLine) col = '#55635a';
+    else if (idx === 0 || idx === 1 || idx === 6) col = '#9aa89e';
+
+    drawText(line, x + 24, ly, col, 11.5, (isGoalLine && solved) ? '700' : '500');
+
+    if (isIjonLine) {
+      const [ix, iy] = ijonPos;
+      const tag = solved ? `# (${ix},${iy}) GOAL!` : `# (${ix},${iy}) new`;
+      drawText(tag, x + w - 14, ly, solved ? COLORS.green : COLORS.cyan, 11, '600', 'right');
+    } else if (!isIjon && idx === 5 && hitDirs.size === 4) {
+      drawText('# 4/4 hit', x + w - 14, ly, COLORS.amber, 10.5, '600', 'right');
+    }
+  });
+}
+
+function drawAct3() {
+  // Left: Coverage only
+  tuiBox(20, 24, 460, 484, 'coverage-only (branches saturated)', `execs:${act3.covExecs.toLocaleString()}`, COLORS.borderHi, COLORS.amber, COLORS.muted);
+  drawMaze(140, 50, 20, act3.covVisited, act3.covPos, false);
+  drawMazeCode(36, 294, 428, 200, MAZE_CODE_COV, act3.covDir, act3.covHitDirs, false, act3.covPos, 0, false);
+
+  // Right: IJON
+  const solved = act3.ijonIdx >= SOL_PATH.length - 1;
+  const ijonPos = SOL_PATH[act3.ijonIdx];
+  tuiBox(500, 24, 460, 484, 'coverage + ijon state', `execs:${act3.ijonExecs}`, solved ? COLORS.green : COLORS.violet, COLORS.violet, COLORS.green);
+  drawMaze(620, 50, 20, act3.ijonVisited, ijonPos, true);
+  drawMazeCode(516, 294, 428, 200, MAZE_CODE_IJON, act3.ijonDir, act3.ijonHitDirs, true, ijonPos, act3.ijonPulse, solved);
+}
+
+// --- Main loop & UI ---
+const playLblEl = document.getElementById('playLbl');
+const speedLblEl = document.getElementById('speedLbl');
+const tabStatusEl = document.getElementById('tabStatus');
+
+function updateStatus() {
+  playLblEl.textContent = playing ? 'pause' : 'play';
+  speedLblEl.textContent = `speed:${speed}x`;
+  tabStatusEl.textContent = `${playing ? 'RUNNING' : 'PAUSED'} · ${speed}x`;
+}
+
+function selectAct(n) {
+  act = n;
+  document.querySelectorAll('.tab').forEach(b => {
+    b.classList.toggle('active', Number(b.dataset.act) === act);
+  });
+  resetCurrent();
+}
+
+function resetCurrent() {
+  resetAct1(); resetAct2(); resetAct3();
+}
+
+document.querySelectorAll('.tab').forEach(btn => {
+  btn.addEventListener('click', () => selectAct(Number(btn.dataset.act)));
+});
+
+document.getElementById('btnPlay').addEventListener('click', () => {
+  playing = !playing;
+  updateStatus();
+});
+document.getElementById('btnReset').addEventListener('click', resetCurrent);
+document.getElementById('btnSpeed').addEventListener('click', () => {
+  speed = speed === 1 ? 2 : (speed === 2 ? 0.5 : 1);
+  updateStatus();
+});
+
+window.addEventListener('keydown', (e) => {
+  if (e.code === 'Space') { e.preventDefault(); playing = !playing; updateStatus(); }
+  else if (e.key === 'r' || e.key === 'R') resetCurrent();
+  else if (e.key === 's' || e.key === 'S') { speed = speed === 1 ? 2 : (speed === 2 ? 0.5 : 1); updateStatus(); }
+  else if (e.key === '1') selectAct(0);
+  else if (e.key === '2') selectAct(1);
+  else if (e.key === '3') selectAct(2);
+});
+
+resetCurrent();
+updateStatus();
+let lastTs = performance.now();
+function loop(now) {
+  const dt = Math.min(0.05, (now - lastTs) / 1000);
+  lastTs = now;
+  if (playing) {
+    if (act === 0) stepAct1(dt);
+    else if (act === 1) stepAct2(dt);
+    else stepAct3(dt);
+  }
+  ctx.fillStyle = COLORS.bg;
+  ctx.fillRect(0, 0, W, H);
+  if (act === 0) drawAct1();
+  else if (act === 1) drawAct2();
+  else drawAct3();
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>

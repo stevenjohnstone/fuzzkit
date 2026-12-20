@@ -1,0 +1,146 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0)"
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  tag-container:
+    name: Tag & Sign GHCR Image
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Log in to GHCR
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@7e8b541eb2e61bf99390e1afd4be13a184e9ebc5 # v3.10.1
+
+      - name: Install ORAS
+        uses: oras-project/setup-oras@7aaaa39a92a58d993bf61fb110ec1fe52ce4b965 # v2.0.5
+
+      - name: Verify release tag matches gem version
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          ruby -e '
+            require_relative "gems/fuzzkit/lib/fuzzkit/version"
+            spec = Gem::Specification.load("gems/fuzzkit/fuzzkit.gemspec")
+            expected = "v#{FuzzKit::VERSION}"
+            abort("Tag #{ENV["TAG"]} != FuzzKit::VERSION (#{expected})") unless ENV["TAG"] == expected
+            abort("Gemspec version #{spec.version} != FuzzKit::VERSION (#{FuzzKit::VERSION})") unless spec.version.to_s == FuzzKit::VERSION
+            puts "OK: tag #{expected} matches fuzzkit #{FuzzKit::VERSION}"
+          '
+
+      - name: Tag and sign multi-arch manifest with release version
+        id: tag
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+          IMAGE: ghcr.io/${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          IMAGE_LC="${IMAGE,,}"
+          SHORT_SHA="${SHA::12}"
+          SRC_REF="${IMAGE_LC}:sha-${SHORT_SHA}"
+          docker buildx imagetools inspect "${SRC_REF}" >/dev/null || {
+            echo "Error: ${SRC_REF} not found in GHCR. Wait for container.yml to finish for this commit before tagging ${TAG}." >&2
+            exit 1
+          }
+          docker buildx imagetools create \
+            -t "${IMAGE_LC}:${TAG}" \
+            "${SRC_REF}"
+          DIGEST="$(docker buildx imagetools inspect "${IMAGE_LC}:${TAG}" --format '{{json .Manifest.Digest}}' | tr -d '"')"
+          cosign sign --yes "${IMAGE_LC}@${DIGEST}"
+          echo "image=${IMAGE_LC}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "digest=${DIGEST}" >> "$GITHUB_OUTPUT"
+
+      - name: Build run-stats.json and attach OCI 1.1 referrer artifact
+        env:
+          IMAGE: ${{ steps.tag.outputs.image }}
+          TAG: ${{ steps.tag.outputs.tag }}
+          DIGEST: ${{ steps.tag.outputs.digest }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          mkdir -p /tmp/release-meta
+          ruby -rjson -rtime -e '
+            rows = File.readlines("bugs/RUNS.jsonl", chomp: true).reject(&:empty?).map { |l| JSON.parse(l) }
+            summary = {
+              schema_version: 1,
+              release: ENV["TAG"],
+              repository: ENV["REPO"],
+              commit: ENV["SHA"],
+              image: "#{ENV["IMAGE"]}@#{ENV["DIGEST"]}",
+              generated_at: Time.now.utc.iso8601,
+              runs_count: rows.size,
+              campaigns: rows.map { |r| r["campaign"] }.compact.uniq.sort,
+              total_execs: rows.sum { |r| r["execs"].to_i },
+              total_duration_s: rows.sum { |r| r["duration_s"].to_i },
+              total_crashes: rows.sum { |r| r["crashes"].to_i },
+              total_hangs: rows.sum { |r| r["hangs"].to_i }
+            }
+            File.write("/tmp/release-meta/run-stats.json", JSON.pretty_generate(summary) + "\n")
+          '
+          cp bugs/RUNS.jsonl /tmp/release-meta/runs.jsonl
+          ATTACH_FILES=(
+            "run-stats.json:application/json"
+            "runs.jsonl:application/x-ndjson"
+          )
+          if [ -f bugs/CLAIMS.jsonl ]; then
+            cp bugs/CLAIMS.jsonl /tmp/release-meta/claims.jsonl
+            ATTACH_FILES+=("claims.jsonl:application/x-ndjson")
+          fi
+          cd /tmp/release-meta
+          ART_DIGEST="$(oras attach "${IMAGE}@${DIGEST}" \
+            --artifact-type application/vnd.ruby-fuzzer.runs.v1+json \
+            --annotation "org.opencontainers.image.title=ruby-fuzzer run stats (${TAG})" \
+            --annotation "org.opencontainers.image.source=https://github.com/${REPO}" \
+            --annotation "org.opencontainers.image.revision=${SHA}" \
+            --annotation "org.opencontainers.image.version=${TAG}" \
+            --format go-template --template '{{.digest}}' \
+            "${ATTACH_FILES[@]}")"
+          cosign sign --yes "${IMAGE}@${ART_DIGEST}"
+
+  publish-gem:
+    name: Publish Gem (RubyGems Trusted Publishing)
+    runs-on: ubuntu-latest
+    needs: [tag-container]
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - uses: ruby/setup-ruby@d04e0ade5751d863a3a446549819cebffb0a6973 # v1.349.0
+        with:
+          ruby-version: "3.3"
+
+      - name: Publish to RubyGems via OIDC
+        uses: rubygems/release-gem@2654a0fe0dc39725c07fe84d7fe863a084f2424e # v1.5.0
+        with:
+          working-directory: gems/fuzzkit
+          setup-trusted-publisher: true

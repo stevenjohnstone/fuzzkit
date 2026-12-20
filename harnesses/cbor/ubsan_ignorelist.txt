@@ -1,0 +1,14 @@
+# Known C UB in cabo/cbor-ruby ext/cbor/buffer.c:446:
+#   _CBOR_buffer_expand (_msgpack_buffer_expand) calls
+#   memcpy(b->tail.last, data, tail_avail) when b->tail.last == NULL and
+#   tail_avail == 0 (nonnull-attribute), inherited from msgpack-ruby.
+# Known C UB in cabo/cbor-ruby ext/cbor/rmem.h:71,80:
+#   _msgpack_rmem_chunk_alloc / _msgpack_rmem_chunk_try_free shift signed `1`
+#   left by 31 places (`1 << pos` instead of `1U << pos`).
+# Scoped strictly so all other UBSan checks and files remain fully active.
+
+[nonnull-attribute]
+fun:_CBOR_buffer_expand
+
+[shift-base]
+src:*ext/cbor/rmem.h

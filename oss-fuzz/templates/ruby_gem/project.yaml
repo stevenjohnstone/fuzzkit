@@ -1,0 +1,12 @@
+homepage: "https://github.com/OWNER/MY_GEM"
+language: ruby
+# Must be a Google-account-linked email for ClusterFuzz access & alerts.
+primary_contact: "maintainer@example.com"
+auto_ccs: []
+main_repo: "https://github.com/OWNER/MY_GEM.git"
+fuzzing_engines:
+  - libfuzzer
+  - afl
+sanitizers:
+  - address
+  - undefined

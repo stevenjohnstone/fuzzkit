@@ -1,0 +1,185 @@
+# Declarative registry of known upstream, pending-ruling, and parse.y issues.
+# Matching buckets are grouped into dedicated `known_issue` clusters by `triage/cluster.rb`
+# and sorted after unknown/new clusters so net-new bugs always surface first.
+#
+# Override path with FUZZ_KNOWN_ISSUES=/path/to/file.yml (or FUZZ_KNOWN_ISSUES=none to disable).
+
+- id: ruby-22663-non-ascii-hash-shorthand
+  title: "Non-ASCII hash-pattern shorthand key under US-ASCII/Windows-31J (pending Ruby #22663)"
+  url: https://bugs.ruby-lang.org/issues/22663
+  kind: pending_ruling
+  match:
+    group: diff_parse_y
+    invariant:
+      kind: syntax_mismatch
+      sub: prism_err_cruby_ok
+      prism: pattern_hash_key_locals
+
+- id: ruby-22620-parse-y-missing-invalid-jump
+  title: "parse.y misses Invalid break/next/retry on dead branches or nested class<<t (Ruby #22620/#22621)"
+  url: https://bugs.ruby-lang.org/issues/22620
+  kind: known_parse_y
+  match:
+    group: diff_parse_y
+    invariant:
+      kind: syntax_mismatch
+      sub: prism_err_cruby_ok
+      prism:
+        - invalid_block_exit
+        - invalid_retry_after_ensure
+
+- id: ruby-22705-parse-y-regx-options-kcode
+  title: "parse.y regx_options() fails to clear kcode when /n overrides an earlier encoding option"
+  url: https://bugs.ruby-lang.org/issues/22705
+  kind: known_parse_y
+  match:
+    group: diff_parse_y
+    invariant:
+      kind: syntax_mismatch
+      sub: prism_ok_cruby_err
+    headline_regex: "regexp encoding option '[^']+' differs from source encoding"
+
+- id: ruby-22706-parse-y-keyword-arg-index-assign
+  title: "parse.y spuriously rejects splatted array with hash/kwarg in index assignment (Ruby #22706)"
+  url: https://bugs.ruby-lang.org/issues/22706
+  kind: known_parse_y
+  match:
+    group: diff_parse_y
+    invariant:
+      kind: syntax_mismatch
+      sub: prism_ok_cruby_err
+    headline_regex: "keyword arg given in index assignment"
+
+- id: ruby-22533-iseq-peephole-infinite-loop
+  title: "CRuby iseq_peephole_optimize infinite loop hang (Ruby #22533)"
+  url: https://bugs.ruby-lang.org/issues/22533
+  kind: known_upstream
+  match:
+    reason: hang
+    frame_regex: "iseq_peephole_optimize"
+
+- id: parse-y-cond-stack-64
+  title: "parse.y 64-bit cond_stack bitstack overflow on >64 nested brackets in while condition"
+  kind: known_parse_y
+  match:
+    group: diff_parse_y
+    invariant:
+      kind: syntax_mismatch
+      sub: prism_ok_cruby_err
+      ctx: while
+      cruby: "SyntaxError:unexpected_do"
+
+- id: prism-void-dregx-compile-check
+  title: "Interpolated regexp (void-context / dead-branch / heredoc) skipped by compile.c vs validated at parse time by Prism"
+  kind: quirk
+  match:
+    group: diff_parse_y
+    invariant:
+      kind: syntax_mismatch
+      sub: prism_err_cruby_ok
+      ctx:
+        - interpolated_regular_expression
+        - interpolated_match_last_line
+        - interpolated_string
+        - embedded_statements
+      prism:
+        - regexp_parse_error
+        - regexp_non_escaped_mbc
+        - regexp_utf8_char_non_utf8_regexp
+        - regexp_invalid_char_property
+        - regexp_interpolation_encoding
+        - regexp_invalid_unicode_range
+        - regexp_encoding_option_mismatch
+        - invalid_multibyte_escape
+
+- id: parse-y-splat-literal-folding
+  title: "Benign AST/codegen difference unfolding static array splats (*%w[...], *%i[...], *[...]) in Array/Call args"
+  kind: quirk
+  match:
+    group: diff_parse_y
+    invariant:
+      kind: ast_tree_mismatch
+      sub: tag
+      ctx:
+        - ARRAY.elem
+        - CALL.arg
+        - ATTRASGN.arg
+      cruby: SPLAT
+
+- id: prism-recursion-depth-error-recovery
+  title: "Prism error-recovery AST recursion depth exceeds soft limit without nesting_too_deep"
+  kind: quirk
+  match:
+    group: prism_flaw
+    invariant:
+      namespace: recursion_depth
+      kind: depth_exceeded
+
+- id: cruby-asan-stack-overflow-memset
+  title: "ASan-bloated C stack frames blow past CRuby's stack check reserve on deep C↔Ruby recursion (SIGSEGV in __asan_memset)"
+  kind: quirk
+  match:
+    verify_profile: cruby_exec
+    reason: SEGV
+    headline_regex: "signal=SIGSEGV in __asan_memset"
+    frame_regex: "rb_vm_call_kw"
+
+- id: cruby-asan-arm64-coroutine-ractor
+  title: "ASan stack-buffer-underflow false positive in arm64 coroutine_initialize (Context.h) on Ractor creation"
+  kind: quirk
+  match:
+    verify_profile: cruby_exec
+    reason:
+      - stack-buffer-underflow
+      - stack-buffer-overflow
+    frame_regex: "coroutine_initialize"
+
+- id: cruby-gmp-oom-abort
+  title: "libgmp default allocator aborts on OOM under cruby_exec RLIMIT_AS (GNU MP: Cannot allocate memory)"
+  kind: quirk
+  match:
+    verify_profile: cruby_exec
+    reason: ABRT
+    frame_regex: "__gmp_default_(?:allocate|reallocate)"
+
+- id: cruby-rust-oom-abort
+  title: "YJIT/ZJIT Rust allocator aborts on OOM under cruby_exec RLIMIT_AS (std::alloc::rust_oom)"
+  kind: quirk
+  match:
+    verify_profile: cruby_exec
+    reason: ABRT
+    frame_regex: "std::alloc::rust_oom"
+
+- id: cruby-rust-oom-abort
+  title: "YJIT/ZJIT Rust allocator aborts on OOM under cruby_exec RLIMIT_AS (memory allocation failed)"
+  kind: quirk
+  match:
+    verify_profile: cruby_exec
+    reason: ABRT
+    preamble_regex: "^memory allocation of \\d+ bytes failed$"
+
+- id: cruby-darray-oom-abort
+  title: "CRuby rb_darray_realloc_mul_add_without_gc aborts on OOM under cruby_exec RLIMIT_AS"
+  kind: quirk
+  match:
+    verify_profile: cruby_exec
+    reason: ABRT
+    headline_regex: "rb_darray_realloc_mul_add_without_gc: failed"
+
+- id: cruby-oom-allocation-too-big
+  title: "CRuby/ASan OOM exit on huge allocation under cruby_exec RLIMIT_AS"
+  kind: quirk
+  match:
+    verify_profile: cruby_exec
+    reason:
+      - allocation-size-too-big
+      - ABRT
+    headline_regex: "failed to allocate memory|allocation-size-too-big"
+
+- id: cruby-ubsan-oom-abort
+  title: "UBSan internal allocator aborts on OOM under cruby_exec RLIMIT_AS (UndefinedBehaviorSanitizer: out of memory)"
+  kind: quirk
+  match:
+    verify_profile: cruby_exec
+    reason: ABRT
+    preamble_regex: "ERROR: UndefinedBehaviorSanitizer: out of memory"

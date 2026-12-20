@@ -1,0 +1,78 @@
+diff --git a/box.c b/box.c
+index 0000000..1111111 100644
+--- a/box.c
++++ b/box.c
+@@ -403,6 +403,18 @@
+  *
+  *  Returns a new Ruby::Box object.
+  */
++#ifdef RUBY_FUZZ_OP_BUDGET
++static long rb_fuzz_box_limit = -1;
++static long rb_fuzz_box_count = 0;
++
++void
++rb_fuzz_set_box_budget(long limit)
++{
++    rb_fuzz_box_limit = limit;
++    rb_fuzz_box_count = 0;
++}
++#endif
++
+ static VALUE
+ box_initialize(VALUE box_value)
+ {
+@@ -416,6 +428,17 @@ box_initialize(VALUE box_value)
+         rb_raise(rb_eRuntimeError, "Ruby Box is disabled. Set RUBY_BOX=1 environment variable to use Ruby::Box.");
+     }
+ 
++#ifdef RUBY_FUZZ_OP_BUDGET
++    if (rb_fuzz_box_limit == 0) {
++        rb_raise(rb_eNotImpError, "Ruby::Box disabled in cruby_exec");
++    }
++    if (rb_fuzz_box_limit > 0) {
++        if (__atomic_add_fetch(&rb_fuzz_box_count, 1, __ATOMIC_RELAXED) > rb_fuzz_box_limit) {
++            rb_raise(rb_eRuntimeError, "Ruby::Box cap exceeded in cruby_exec");
++        }
++    }
++#endif
++
+     entry = rb_class_new_instance_pass_kw(0, NULL, rb_cBoxEntry);
+     box = get_box_struct_internal(entry);
+ 
+diff --git a/ractor.c b/ractor.c
+index 0000000..1111111 100644
+--- a/ractor.c
++++ b/ractor.c
+@@ -932,9 +932,32 @@
+     RB_GC_GUARD(rv);
+ }
+ 
++#ifdef RUBY_FUZZ_OP_BUDGET
++static long rb_fuzz_ractor_limit = -1;
++static long rb_fuzz_ractor_count = 0;
++
++void
++rb_fuzz_set_ractor_budget(long limit)
++{
++    rb_fuzz_ractor_limit = limit;
++    rb_fuzz_ractor_count = 0;
++}
++#endif
++
+ static VALUE
+ ractor_create(rb_execution_context_t *ec, VALUE self, VALUE loc, VALUE name, VALUE args, VALUE block)
+ {
++#ifdef RUBY_FUZZ_OP_BUDGET
++    if (rb_fuzz_ractor_limit == 0) {
++        rb_raise(rb_eNotImpError, "Ractor disabled in cruby_exec");
++    }
++    if (rb_fuzz_ractor_limit > 0) {
++        if (__atomic_add_fetch(&rb_fuzz_ractor_count, 1, __ATOMIC_RELAXED) > rb_fuzz_ractor_limit) {
++            rb_raise(rb_eRuntimeError, "Ractor cap exceeded in cruby_exec");
++        }
++    }
++#endif
++
+     /* Same semantics as Ractor.shareable_proc: the block is duplicated (the caller's
+      * Proc is never mutated), may read outer variables which are never reassigned and
+      * whose values are shareable, and `self` is replaced by the new Ractor when run.

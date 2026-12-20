@@ -1,0 +1,91 @@
+#!/usr/bin/env bash
+# Build prebuilt static CRuby trees under /opt/ruby-afl/{nosan,ubsan,asan}
+# inside the Docker image so :ruby_afl gem campaigns skip recompiling CRuby.
+set -euo pipefail
+
+RUBY_SRC_REPO="${1:-/opt/ruby}"
+OUT_BASE="${2:-/opt/ruby-afl}"
+JOBS="$(nproc 2>/dev/null || echo 4)"
+WITH_EXT="stringio,strscan,date,coverage,json,cgi/escape"
+
+RUBY_HEAD="$(git -c safe.directory='*' -C "$RUBY_SRC_REPO" rev-parse HEAD)"
+CLEAN_SRC="$OUT_BASE/src"
+
+echo "[prebuilt-ruby] Preparing clean CRuby source ($RUBY_HEAD) in $CLEAN_SRC ..."
+rm -rf "$OUT_BASE"
+mkdir -p "$CLEAN_SRC"
+git -c safe.directory='*' -C "$RUBY_SRC_REPO" archive HEAD | tar -x -C "$CLEAN_SRC"
+[ -f "$CLEAN_SRC/gems/bundled_gems" ] && : > "$CLEAN_SRC/gems/bundled_gems"
+(cd "$CLEAN_SRC" && ([ -f configure ] || ./autogen.sh))
+
+build_variant() {
+  local name="$1"
+  local cflags="$2"
+  local ldflags="$3"
+  local dir="$OUT_BASE/$name"
+
+  echo "[prebuilt-ruby] Building variant '$name' in $dir ..."
+  mkdir -p \
+    "$dir/prism/util" \
+    "$dir/enc/trans" \
+    "$dir/gc/default" \
+    "$dir/missing" \
+    "$dir/coroutine/arm64" \
+    "$dir/coroutine/amd64" \
+    "$dir/coroutine/copy" \
+    "$dir/coroutine/ucontext" \
+    "$dir/ccan/list" \
+    "$dir/dmyext"
+
+  (
+    cd "$dir"
+    CC="clang" \
+    CFLAGS="$cflags" \
+    LDFLAGS="$ldflags" \
+      "$CLEAN_SRC/configure" \
+        --disable-shared \
+        --disable-install-doc \
+        --disable-yjit \
+        --disable-zjit \
+        --disable-dtrace \
+        --disable-rubygems \
+        --with-static-linked-ext \
+        --with-ext="$WITH_EXT"
+    ASAN_OPTIONS=detect_leaks=0 make -j"$JOBS" ruby
+  )
+
+  # Generate static_ext_preload.inc for ruby_afl_runner.c
+  ruby -e '
+    src = File.read(ARGV[0])
+    lines = []
+    src.scan(/init\((Init_\w+),\s*"([^"]+)"\)/) do |fn, ext_name|
+      lines << "{ extern void #{fn}(void); #{fn}(); rb_provide(\"#{ext_name}.so\"); }"
+    end
+    File.write(ARGV[1], lines.join("\n") + "\n")
+  ' "$dir/ext/extinit.c" "$dir/static_ext_preload.inc"
+
+  printf '%s\n' "$RUBY_HEAD" > "$dir/.ruby_head"
+  printf '%s\n' "$WITH_EXT" > "$dir/.with_ext"
+
+  # Prune intermediate .o files (keep extinit.o, encinit.o, dmyenc.o) to keep image lean
+  find "$dir" -name '*.o' \
+    ! -path "$dir/ext/extinit.o" \
+    ! -path "$dir/enc/encinit.o" \
+    ! -path "$dir/dmyenc.o" \
+    -delete
+  rm -f "$dir/miniruby"
+}
+
+build_variant "nosan" \
+  "-O2 -g -fno-omit-frame-pointer" \
+  ""
+
+build_variant "ubsan" \
+  "-O2 -g -fno-omit-frame-pointer -fsanitize=undefined -fno-sanitize=function,alignment -fno-sanitize-recover=undefined -DVM_CHECK_MODE=1" \
+  "-fsanitize=undefined -fno-sanitize=function,alignment -fno-sanitize-recover=undefined"
+
+build_variant "asan" \
+  "-O2 -g -fno-omit-frame-pointer -fsanitize=address -fsanitize=undefined -fno-sanitize=function,alignment -fno-sanitize-recover=undefined -DVM_CHECK_MODE=1" \
+  "-fsanitize=address -fsanitize=undefined -fno-sanitize=function,alignment -fno-sanitize-recover=undefined"
+
+echo "[prebuilt-ruby] Done: $(du -sh "$OUT_BASE"/* | tr '\n' ' ')"

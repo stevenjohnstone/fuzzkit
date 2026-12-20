@@ -1,0 +1,105 @@
+# frozen_string_literal: true
+
+# Curated + scraped table of trusted JMESPath expressions for untrusted-JSON
+# fuzzing (`jmespath_hybrid`).
+#
+# Combines real production AWS SDK for Ruby waiter expressions (EC2, ECS, RDS,
+# DynamoDB, Lambda, CloudFormation, S3, IAM) with spec-valid expressions
+# exercising all 26 JMESPath built-in functions, slicing, flattening,
+# projections, filters, comparators, pipes, and multiselects.
+
+module JmespathTrustedExpressions
+  EXPRS = [
+    # --- Real AWS SDK for Ruby waiter expressions (aws/aws-sdk-ruby) ---
+    "length(services[?!(length(deployments) == `1` && running_count == desired_count)]) == `0`",
+    "length(kinesis_data_stream_destinations) > `0` && length(kinesis_data_stream_destinations[?destination_status == 'DISABLED' || destination_status == 'ENABLE_FAILED']) == length(kinesis_data_stream_destinations)",
+    "reservations[].instances[].state.name",
+    "length(images[]) > `0`",
+    "length(internet_gateways[].internet_gateway_id) > `0`",
+    "import_snapshot_tasks[].snapshot_task_detail.status",
+    "instance_statuses[].instance_status.status",
+    "db_instances[].db_instance_status",
+    "length(db_cluster_snapshots) == `0`",
+    "vpc_peering_connections[].status.code",
+    "configuration.last_update_status",
+    "bundle_tasks[].state",
+    "export_description.export_status",
+
+    # --- Short-keyed equivalents of real AWS patterns (hit frequently by JsonGen) ---
+    "length(a[?!(length(b) == `1` && c == d)]) == `0`",
+    "length(a) > `0` && length(a[?b == 'x' || c == 'y']) == length(a)",
+    "a[].b[].c",
+    "length(a[]) > `0`",
+
+    # --- All 26 JMESPath built-in functions on untrusted JSON ---
+    "abs(@)",
+    "abs(a)",
+    "avg(@)",
+    "avg(a)",
+    "ceil(@)",
+    "ceil(a)",
+    "contains(@, a)",
+    "contains(a, b)",
+    "ends_with(a, b)",
+    "floor(@)",
+    "floor(a)",
+    "join(',', @)",
+    "join(',', a)",
+    "keys(@)",
+    "keys(a)",
+    "length(@)",
+    "map(&a, @)",
+    "map(&to_string(@), @)",
+    "max(@)",
+    "max(a)",
+    "max_by(@, &a)",
+    "max_by(a, &b)",
+    "merge(@, a)",
+    "merge(a, b, c)",
+    "min(@)",
+    "min(a)",
+    "min_by(@, &a)",
+    "min_by(a, &b)",
+    "not_null(a, b, c, `[]`)",
+    "reverse(@)",
+    "reverse(a)",
+    "sort(@)",
+    "sort(a)",
+    "sort_by(@, &a)",
+    "sort_by(a, &b)",
+    "starts_with(a, b)",
+    "sum(@)",
+    "sum(a)",
+    "to_array(@)",
+    "to_number(@)",
+    "to_number(a)",
+    "to_string(@)",
+    "to_string(a)",
+    "type(@)",
+    "values(@)",
+    "values(a)",
+
+    # --- Projections, filters, slices, comparators, pipes, multiselects ---
+    "@ == @",
+    "a == b",
+    "a != b",
+    "a < b",
+    "a <= b",
+    "a > b",
+    "a >= b",
+    "a && b || !c",
+    "[?a > `0`].b",
+    "[?a == b]",
+    "[][]",
+    "[*].a",
+    "*.*",
+    "[0:10:2]",
+    "[::-1]",
+    "{k: a, v: [b, c], t: type(@)}",
+    "[a, b, c] | sort(@) | reverse(@) | to_string(@)",
+    "keys(@) | sort(@) | join(',', @)",
+    "values(@) | [] | length(@)",
+    "to_s",
+    "__trap__"
+  ].freeze
+end

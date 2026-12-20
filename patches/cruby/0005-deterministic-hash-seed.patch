@@ -1,0 +1,48 @@
+diff --git a/random.c b/random.c
+index 0000000..1111111 100644
+--- a/random.c
++++ b/random.c
+@@ -627,6 +627,23 @@
+ int
+ ruby_fill_random_bytes(void *seed, size_t size, int need_secure)
+ {
++#ifdef RUBY_FUZZ_OP_BUDGET
++    {
++        const char *fuzz_seed = getenv("FUZZ_CRUBY_HASH_SEED");
++        if (fuzz_seed && *fuzz_seed) {
++            static uint64_t s = 0;
++            if (s == 0) {
++                s = (uint64_t)strtoull(fuzz_seed, NULL, 0) | 1ULL;
++            }
++            unsigned char *p = (unsigned char *)seed;
++            for (size_t i = 0; i < size; ++i) {
++                s = s * 6364136223846793005ULL + 1442695040888963407ULL;
++                p[i] = (unsigned char)(s >> 56);
++            }
++            return 0;
++        }
++    }
++#endif
+     int ret = fill_random_bytes_syscall(seed, size, need_secure);
+     if (ret == 0) return ret;
+     if (fill_random_bytes_lib(seed, size) == 0) return 0;
+@@ -1734,6 +1751,19 @@
+ void
+ Init_RandomSeedCore(void)
+ {
++#ifdef RUBY_FUZZ_OP_BUDGET
++    {
++        const char *fuzz_seed = getenv("FUZZ_CRUBY_HASH_SEED");
++        if (fuzz_seed && *fuzz_seed) {
++            uint64_t s = (uint64_t)strtoull(fuzz_seed, NULL, 0);
++            for (size_t i = 0; i < numberof(hash_salt.u32); ++i) {
++                s = s * 6364136223846793005ULL + 1442695040888963407ULL;
++                hash_salt.u32[i] = (uint32_t)(s >> 32);
++            }
++            return;
++        }
++    }
++#endif
+     if (!fill_random_bytes(&hash_salt, sizeof(hash_salt), FALSE)) return;
+ 
+     /*

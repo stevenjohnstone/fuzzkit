@@ -1,0 +1,574 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>ast_minimizer :: TUI</title>
+<style>
+  :root {
+    --bg: #0c0e0d;
+    --panel: #101311;
+    --bar: #141816;
+    --border: #2c3630;
+    --border-hi: #48594f;
+    --text: #d6ddd8;
+    --muted: #728076;
+    --green: #5fd38d;
+    --cyan: #6cb6c2;
+    --amber: #e5b567;
+    --red: #e06c75;
+    --violet: #b794f4;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: "JetBrains Mono", "SF Mono", "Fira Code", ui-monospace, Menlo, Consolas, monospace;
+    padding: 8px;
+    font-size: 13px;
+  }
+  .tui-pane {
+    max-width: 940px;
+    margin: 0 auto;
+    border: 1px solid var(--border-hi);
+    background: var(--panel);
+  }
+  .tui-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 10px 0 6px;
+    border-bottom: 1px solid var(--border);
+    background: var(--bar);
+    gap: 10px;
+    flex-wrap: wrap;
+    font-size: 12px;
+  }
+  .tab-list { display: flex; gap: 2px; flex-wrap: wrap; }
+  button.tab {
+    background: transparent;
+    border: 0;
+    color: var(--muted);
+    padding: 7px 11px;
+    cursor: pointer;
+    font-family: inherit;
+    font-size: 12px;
+    font-weight: 600;
+  }
+  button.tab .num { color: var(--border-hi); margin-right: 4px; }
+  button.tab:hover { color: var(--text); background: #191f1c; }
+  button.tab.active { color: #0c0e0d; background: var(--green); }
+  button.tab.active.byte { color: #0c0e0d; background: var(--red); }
+  button.tab.active .num { color: #0c0e0d; }
+
+  .tui-meta {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 4px 0;
+  }
+  .size-tag { color: var(--cyan); font-weight: 700; }
+  .exec-tag { color: var(--amber); font-weight: 700; }
+
+  /* Status strip */
+  .op-bar {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 7px 12px;
+    border-bottom: 1px dashed var(--border);
+    background: #0d100e;
+    min-height: 38px;
+    flex-wrap: wrap;
+    font-size: 12px;
+  }
+  .phase-badge {
+    font-weight: 700;
+    padding: 1px 7px;
+    min-width: 82px;
+    text-align: center;
+    letter-spacing: 0.04em;
+  }
+  .phase-badge.try    { background: var(--amber); color: #0c0e0d; }
+  .phase-badge.pruned { background: var(--green); color: #0c0e0d; }
+  .phase-badge.revert { background: var(--cyan);  color: #0c0e0d; }
+  .phase-badge.synerr { background: var(--red);   color: #0c0e0d; }
+  .phase-badge.done   { background: var(--green); color: #0c0e0d; }
+  .op-desc { color: var(--text); }
+
+  /* Code viewport */
+  .code-stage {
+    padding: 14px 14px 12px;
+    min-height: 295px;
+    background: #0a0c0b;
+    overflow-x: auto;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    gap: 10px;
+  }
+  .code-lines {
+    width: 100%;
+    font-size: 13.5px;
+    line-height: 1.65;
+  }
+  .code-line {
+    display: flex;
+    align-items: baseline;
+    white-space: pre;
+    min-height: 1.65em;
+  }
+  .ln {
+    width: 30px;
+    flex-shrink: 0;
+    text-align: right;
+    padding-right: 10px;
+    margin-right: 10px;
+    border-right: 1px solid #1e2521;
+    color: #46544b;
+    user-select: none;
+    font-size: 12px;
+  }
+  .lc { flex: 1; color: var(--text); }
+
+  .tok-kw  { color: #b794f4; }
+  .tok-num { color: #e5b567; }
+  .tok-str { color: #6cb6c2; }
+  .tok-con { color: #8ab4c9; }
+
+  .hl-try {
+    background: rgba(229, 181, 103, 0.22);
+    outline: 1px solid var(--amber);
+    text-decoration: line-through;
+    color: #fff4d6;
+  }
+  .hl-try span { color: #fff4d6; }
+
+  .hl-revert {
+    background: rgba(108, 182, 194, 0.22);
+    outline: 1px solid var(--cyan);
+    color: #e0f7fa;
+  }
+  .hl-revert span { color: #e0f7fa; }
+
+  .hl-synerr {
+    background: rgba(224, 108, 117, 0.25);
+    outline: 1px solid var(--red);
+    color: #ffe4e6;
+  }
+  .hl-synerr span { color: #ffe4e6; }
+
+  .hl-final {
+    background: rgba(95, 211, 141, 0.20);
+    outline: 1px solid var(--green);
+    color: #e6ffef;
+  }
+  .hl-final span { color: #e6ffef; }
+
+  .oracle-bar {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    padding: 6px 10px;
+    border: 1px dashed var(--border);
+    background: #0d100e;
+    font-size: 12px;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .c-g { color: var(--green); font-weight: 700; }
+  .c-a { color: var(--amber); font-weight: 700; }
+  .c-c { color: var(--cyan);  font-weight: 700; }
+  .c-r { color: var(--red);   font-weight: 700; }
+
+  .keybar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 6px 12px;
+    border-top: 1px solid var(--border);
+    background: var(--bar);
+    gap: 10px;
+    flex-wrap: wrap;
+    font-size: 12px;
+  }
+  .keys { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+  button.kbtn {
+    background: transparent;
+    border: 0;
+    color: var(--muted);
+    font-family: inherit;
+    font-size: 12px;
+    cursor: pointer;
+    padding: 2px 4px;
+  }
+  button.kbtn .k { color: var(--green); font-weight: 700; margin-right: 4px; }
+  button.kbtn:hover { color: var(--text); background: #1d2420; }
+</style>
+</head>
+<body>
+  <div class="tui-pane">
+    <div class="tui-header">
+      <div class="tab-list">
+        <button class="tab active" data-mode="0"><span class="num">[1]</span>prism ast shrink (246B &rarr; 21B)</button>
+        <button class="tab" data-mode="1"><span class="num">[2]</span>raw byte tmin (syntax errors)</button>
+      </div>
+      <div class="tui-meta">
+        <span class="size-tag" id="sizeTag">247 B</span>
+        <span class="exec-tag" id="execTag">execs:0</span>
+      </div>
+    </div>
+
+    <div class="op-bar">
+      <span class="phase-badge try" id="phaseBadge">TRY CUT</span>
+      <span class="op-desc" id="opDesc"></span>
+    </div>
+
+    <div class="code-stage">
+      <div class="code-lines" id="codeLines"></div>
+      <div class="oracle-bar">
+        <span id="oracleLeft"></span>
+        <span id="oracleRight"></span>
+      </div>
+    </div>
+
+    <div class="keybar">
+      <div class="keys">
+        <button class="kbtn" id="btnPlay"><span class="k">[space]</span><span id="playLbl">pause</span></button>
+        <button class="kbtn" id="btnNext"><span class="k">[&rarr;]</span>step</button>
+        <button class="kbtn" id="btnReset"><span class="k">[r]</span>restart</button>
+        <button class="kbtn" id="btnSpeed"><span class="k">[s]</span><span id="speedLbl">1x</span></button>
+      </div>
+      <div style="color:var(--muted);font-size:11.5px"><span style="color:var(--green)">[1/2]</span> switch mode</div>
+    </div>
+  </div>
+
+<script>
+const CRASH_INPUT = `def calc(x = 1)
+  arr ||= (1...5).to_a.rotate(1)
+  begin
+    arr&.map do |n| GC.start; n.pow(3, 7) + x end
+  rescue => e
+    case e; in StandardError; %I[a #{x}] end
+  ensure
+    arr&.clear
+  end
+end
+
+3.times { |i| calc(0x7fffffff) unless i > 0 }`;
+
+// Tab 0: Structure-aware Prism AST minimization (bug is triggered by GC.start + n.pow(3, 7))
+const AST_STEPS = [
+  {
+    code: CRASH_INPUT,
+    target: '  ensure\n    arr&.clear\n',
+    execs: 1,
+    tryDesc: 'Prune AST EnsureNode subtree (21 bytes)',
+    result: 'pruned',
+    nextCode: `def calc(x = 1)
+  arr ||= (1...5).to_a.rotate(1)
+  begin
+    arr&.map do |n| GC.start; n.pow(3, 7) + x end
+  rescue => e
+    case e; in StandardError; %I[a #{x}] end
+  end
+end
+
+3.times { |i| calc(0x7fffffff) unless i > 0 }`,
+    oracle: 'Replay still hits SIGABRT -> keep cut! (valid Ruby)',
+    tag: '<span class="c-g">[CRASH KEPT]</span>'
+  },
+  {
+    target: '  begin\n    arr&.map do |n| GC.start; n.pow(3, 7) + x end\n  rescue => e\n    case e; in StandardError; %I[a #{x}] end\n  end',
+    execs: 2,
+    tryDesc: 'Unwrap BeginNode -> hoist body, drop RescueNode (66 bytes)',
+    result: 'pruned',
+    nextCode: `def calc(x = 1)
+  arr ||= (1...5).to_a.rotate(1)
+  arr&.map do |n| GC.start; n.pow(3, 7) + x end
+end
+
+3.times { |i| calc(0x7fffffff) unless i > 0 }`,
+    oracle: 'Replay still hits SIGABRT -> rescue was dead code!',
+    tag: '<span class="c-g">[CRASH KEPT]</span>'
+  },
+  {
+    target: 'GC.start; ',
+    execs: 3,
+    tryDesc: 'Try deleting CallNode GC.start inside block',
+    result: 'revert',
+    nextCode: null,
+    oracle: 'Replay exited 0 (no crash!) -> GC.start is REQUIRED, revert!',
+    tag: '<span class="c-c">[NO CRASH: REVERT]</span>'
+  },
+  {
+    target: '(1...5).to_a.rotate(1)',
+    execs: 4,
+    tryDesc: 'Shrink chained CallNode receiver -> literal [1]',
+    result: 'pruned',
+    nextCode: `def calc(x = 1)
+  arr ||= [1]
+  arr&.map do |n| GC.start; n.pow(3, 7) + x end
+end
+
+3.times { |i| calc(0x7fffffff) unless i > 0 }`,
+    oracle: 'Replay still hits SIGABRT -> [1] suffices!',
+    tag: '<span class="c-g">[CRASH KEPT]</span>'
+  },
+  {
+    target: '3.times { |i| calc(0x7fffffff) unless i > 0 }',
+    execs: 5,
+    tryDesc: 'Unwrap loop + modifier guard -> bare call calc(1)',
+    result: 'pruned',
+    nextCode: `def calc(x = 1)
+  arr ||= [1]
+  arr&.map do |n| GC.start; n.pow(3, 7) + x end
+end
+
+calc(1)`,
+    oracle: 'Replay still hits SIGABRT -> loop & 0x7fffffff unnecessary!',
+    tag: '<span class="c-g">[CRASH KEPT]</span>'
+  },
+  {
+    target: 'def calc(x = 1)\n  arr ||= [1]\n  arr&.map do |n| GC.start; n.pow(3, 7) + x end\nend\n\ncalc(1)',
+    execs: 6,
+    tryDesc: 'Inline DefNode & shrink block -> minimal expression',
+    result: 'done',
+    nextCode: 'GC.start; 1.pow(3, 7)',
+    oracle: 'Minimal 21-byte reproducer found in 6 valid replays (91% smaller)!',
+    tag: '<span class="c-g">[MINIMIZED: 21B]</span>'
+  }
+];
+
+// Tab 1: Raw byte-level minimizer hitting SyntaxErrors on Ruby
+const BYTE_STEPS = [
+  {
+    code: CRASH_INPUT,
+    target: 'def calc(x = 1)\n',
+    execs: 1,
+    tryDesc: 'Byte chunk delete: bytes 0..15 ("def calc(x = 1)\\n")',
+    oracle: 'SyntaxError: unexpected "end" -> wasted exec, revert!',
+    tag: '<span class="c-r">[SYNTAX ERR]</span>'
+  },
+  {
+    code: CRASH_INPUT,
+    target: '  begin\n',
+    execs: 2,
+    tryDesc: 'Byte chunk delete: bytes 49..56 ("  begin\\n")',
+    oracle: 'SyntaxError: unexpected "rescue" -> wasted exec, revert!',
+    tag: '<span class="c-r">[SYNTAX ERR]</span>'
+  },
+  {
+    code: CRASH_INPUT,
+    target: 'do |n| ',
+    execs: 3,
+    tryDesc: 'Byte chunk delete: bytes 69..75 ("do |n| ")',
+    oracle: 'SyntaxError: unexpected "end" -> wasted exec, revert!',
+    tag: '<span class="c-r">[SYNTAX ERR]</span>'
+  },
+  {
+    code: CRASH_INPUT,
+    target: 'end\n\n3.times {',
+    execs: 4,
+    tryDesc: 'Byte chunk delete: cross-line bytes 198..211',
+    oracle: 'SyntaxError: unterminated block -> 4/4 execs wasted on SyntaxError!',
+    tag: '<span class="c-r">[SYNTAX ERR]</span>'
+  }
+];
+
+const KEYWORDS = new Set(['def','end','begin','rescue','ensure','case','in','if','unless','do']);
+function esc(s) { return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
+function hiRuby(text) {
+  const re = /(%[wWiI]\[[^\]]*\]|0x[0-9a-fA-F]+|\b\d+\b|\b[A-Z][A-Za-z0-9_]*\b|\b[a-z_][a-zA-Z0-9_]*\b)/g;
+  let out = '', last = 0, m;
+  while ((m = re.exec(text)) !== null) {
+    if (m.index > last) out += esc(text.slice(last, m.index));
+    const tok = m[0];
+    let cls = null;
+    if (tok[0] === '%') cls = 'tok-str';
+    else if (/^(0x|\d)/.test(tok)) cls = 'tok-num';
+    else if (/^[A-Z]/.test(tok)) cls = 'tok-con';
+    else if (KEYWORDS.has(tok)) cls = 'tok-kw';
+    out += cls ? `<span class="${cls}">${esc(tok)}</span>` : esc(tok);
+    last = re.lastIndex;
+  }
+  if (last < text.length) out += esc(text.slice(last));
+  return out;
+}
+
+function renderCode(code, hiStart, hiEnd, hiClass) {
+  const lines = code.split('\n');
+  let offset = 0, html = '';
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const ls = offset, le = offset + line.length;
+    offset = le + 1;
+    let lh = '';
+    if (hiClass && hiEnd > ls && hiStart < le) {
+      const s = Math.max(0, hiStart - ls), e = Math.min(line.length, hiEnd - ls);
+      const before = line.slice(0, s), mid = line.slice(s, e), after = line.slice(e);
+      const leadWs = (hiStart < ls) ? mid.match(/^\s*/)[0] : '';
+      const inner = mid.slice(leadWs.length);
+      lh = hiRuby(before + leadWs)
+        + (inner.length ? `<span class="${hiClass}">${hiRuby(inner)}</span>` : '')
+        + hiRuby(after);
+    } else {
+      lh = hiRuby(line);
+    }
+    html += `<div class="code-line"><span class="ln">${String(i + 1).padStart(2, ' ')}</span><span class="lc">${lh || ' '}</span></div>`;
+  }
+  return html;
+}
+
+// Precompute current code at each AST step
+let cur = CRASH_INPUT;
+for (const st of AST_STEPS) {
+  st.code = cur;
+  if (st.nextCode) cur = st.nextCode;
+}
+
+let mode = 0;
+let stepIdx = 0;
+let phase = 'try'; // 'try' | 'result'
+let playing = true;
+let speed = 1;
+let elapsed = 0;
+let lastTs = performance.now();
+
+function render() {
+  const badge = document.getElementById('phaseBadge');
+  const desc = document.getElementById('opDesc');
+  const linesEl = document.getElementById('codeLines');
+  const oLeft = document.getElementById('oracleLeft');
+  const oRight = document.getElementById('oracleRight');
+  const sizeTag = document.getElementById('sizeTag');
+  const execTag = document.getElementById('execTag');
+
+  if (mode === 0) {
+    const st = AST_STEPS[stepIdx];
+    const start = st.code.indexOf(st.target);
+    const end = start + st.target.length;
+    execTag.textContent = `execs:${phase === 'try' ? st.execs - 1 : st.execs}`;
+
+    if (phase === 'try') {
+      sizeTag.textContent = `${st.code.length} B`;
+      badge.textContent = 'TRY CUT';
+      badge.className = 'phase-badge try';
+      desc.textContent = st.tryDesc;
+      linesEl.innerHTML = renderCode(st.code, start, end, 'hl-try');
+      oLeft.textContent = 'Testing pruned AST against crash oracle...';
+      oRight.innerHTML = '<span class="c-a">[REPLAY]</span>';
+    } else if (st.result === 'revert') {
+      sizeTag.textContent = `${st.code.length} B`;
+      badge.textContent = 'REVERTED';
+      badge.className = 'phase-badge revert';
+      desc.textContent = 'Keeping required AST node: GC.start';
+      linesEl.innerHTML = renderCode(st.code, start, end, 'hl-revert');
+      oLeft.textContent = st.oracle;
+      oRight.innerHTML = st.tag;
+    } else if (st.result === 'done') {
+      sizeTag.textContent = `${st.nextCode.length} B`;
+      badge.textContent = 'MINIMAL';
+      badge.className = 'phase-badge done';
+      desc.textContent = 'Done: 1-line minimal Ruby reproducer';
+      linesEl.innerHTML = renderCode(st.nextCode, 0, st.nextCode.length, 'hl-final');
+      oLeft.textContent = st.oracle;
+      oRight.innerHTML = st.tag;
+    } else {
+      sizeTag.textContent = `${st.nextCode.length} B`;
+      badge.textContent = 'PRUNED';
+      badge.className = 'phase-badge pruned';
+      desc.textContent = `Kept cut (${st.code.length}B -> ${st.nextCode.length}B)`;
+      linesEl.innerHTML = renderCode(st.nextCode, -1, -1, null);
+      oLeft.textContent = st.oracle;
+      oRight.innerHTML = st.tag;
+    }
+  } else {
+    const st = BYTE_STEPS[stepIdx];
+    const start = st.code.indexOf(st.target);
+    const end = start + st.target.length;
+    sizeTag.textContent = `${st.code.length} B (stuck)`;
+    execTag.textContent = `execs:${phase === 'try' ? st.execs - 1 : st.execs}`;
+
+    if (phase === 'try') {
+      badge.textContent = 'TRY DEL';
+      badge.className = 'phase-badge try';
+      desc.textContent = st.tryDesc;
+      linesEl.innerHTML = renderCode(st.code, start, end, 'hl-try');
+      oLeft.textContent = 'Deleting raw byte slice without AST awareness...';
+      oRight.innerHTML = '<span class="c-a">[REPLAY]</span>';
+    } else {
+      badge.textContent = 'SYNTAX ERR';
+      badge.className = 'phase-badge synerr';
+      desc.textContent = 'Rejected by parser before VM even ran';
+      linesEl.innerHTML = renderCode(st.code, start, end, 'hl-synerr');
+      oLeft.textContent = st.oracle;
+      oRight.innerHTML = st.tag;
+    }
+  }
+}
+
+function advance() {
+  const list = mode === 0 ? AST_STEPS : BYTE_STEPS;
+  if (phase === 'try') {
+    phase = 'result';
+  } else {
+    phase = 'try';
+    stepIdx = (stepIdx + 1) % list.length;
+  }
+  elapsed = 0;
+  render();
+}
+
+function selectMode(m) {
+  mode = m; stepIdx = 0; phase = 'try'; elapsed = 0;
+  document.querySelectorAll('.tab').forEach(b => {
+    const active = Number(b.dataset.mode) === m;
+    b.classList.toggle('active', active);
+    b.classList.toggle('byte', active && m === 1);
+  });
+  render();
+}
+
+function tick(now) {
+  const dt = Math.min(100, now - lastTs);
+  lastTs = now;
+  if (playing) {
+    elapsed += dt;
+    const list = mode === 0 ? AST_STEPS : BYTE_STEPS;
+    const isFinal = (phase === 'result' && stepIdx === list.length - 1);
+    const dur = (isFinal ? 2400 : (phase === 'try' ? 1200 : 1400)) / speed;
+    if (elapsed >= dur) advance();
+  }
+  requestAnimationFrame(tick);
+}
+
+document.querySelectorAll('.tab').forEach(b => b.addEventListener('click', () => selectMode(Number(b.dataset.mode))));
+document.getElementById('btnPlay').addEventListener('click', () => {
+  playing = !playing;
+  document.getElementById('playLbl').textContent = playing ? 'pause' : 'play';
+});
+document.getElementById('btnNext').addEventListener('click', () => {
+  playing = false; document.getElementById('playLbl').textContent = 'play'; advance();
+});
+document.getElementById('btnReset').addEventListener('click', () => {
+  stepIdx = 0; phase = 'try'; elapsed = 0; render();
+});
+document.getElementById('btnSpeed').addEventListener('click', () => {
+  speed = speed === 1 ? 2 : (speed === 2 ? 0.5 : 1);
+  document.getElementById('speedLbl').textContent = `${speed}x`;
+});
+window.addEventListener('keydown', (e) => {
+  if (e.code === 'Space') { e.preventDefault(); document.getElementById('btnPlay').click(); }
+  else if (e.code === 'ArrowRight') document.getElementById('btnNext').click();
+  else if (e.key === 'r' || e.key === 'R') document.getElementById('btnReset').click();
+  else if (e.key === 's' || e.key === 'S') document.getElementById('btnSpeed').click();
+  else if (e.key === '1') selectMode(0);
+  else if (e.key === '2') selectMode(1);
+});
+
+selectMode(0);
+requestAnimationFrame(tick);
+</script>
+</body>
+</html>

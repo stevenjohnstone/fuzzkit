@@ -1,0 +1,1 @@
+defined?(class B; yield; end); defined?(module B; yield; end)

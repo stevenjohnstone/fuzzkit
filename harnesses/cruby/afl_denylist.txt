@@ -1,0 +1,7 @@
+# AFL++ instrumentation denylist for CRuby fuzz builds.
+# Exclude wall-clock timer thread and signal handlers that race with execution
+# time and cause false-positive var_behavior / stability drops.
+fun:timer_thread_func
+fun:timeslice_scan
+fun:on_vtalrm
+fun:on_alrm

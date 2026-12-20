@@ -1,0 +1,151 @@
+diff --git a/thread.c b/thread.c
+index bf4108d..2834aee 100644
+--- a/thread.c
++++ b/thread.c
+@@ -2875,6 +2875,44 @@ static void threadptr_interrupt_exec_exec(rb_thread_t *th);
+ //   * during VM shutdown (`rb_ractor_terminate_all`)
+ //   * Call to Thread#exit for current thread (`rb_thread_kill`)
+ //   * Call to Thread#raise for current thread
++#ifdef RUBY_FUZZ_OP_BUDGET
++volatile int64_t rb_fuzz_ops_remaining = 0;
++volatile sig_atomic_t rb_fuzz_budget_hit = 0;
++volatile sig_atomic_t rb_fuzz_budget_trips = 0;
++
++void
++rb_fuzz_set_op_budget(int64_t ops)
++{
++    rb_fuzz_budget_hit = 0;
++    rb_fuzz_budget_trips = 0;
++    rb_fuzz_ops_remaining = ops;
++}
++
++void
++rb_fuzz_trip_budget(void)
++{
++    rb_fuzz_budget_hit = 1;
++    rb_execution_context_t *ec = rb_current_execution_context(false);
++    if (ec) {
++        RUBY_VM_SET_TIMER_INTERRUPT(ec);
++    }
++}
++
++int
++rb_fuzz_charge_ops(int64_t cost)
++{
++    if (rb_fuzz_ops_remaining > 0) {
++        if (rb_fuzz_ops_remaining <= cost) {
++            rb_fuzz_ops_remaining = 0;
++            rb_fuzz_trip_budget();
++            return 1;
++        }
++        rb_fuzz_ops_remaining -= cost;
++    }
++    return 0;
++}
++#endif
++
+ int
+ rb_threadptr_execute_interrupts(rb_thread_t *th, int blocking_timing)
+ {
+@@ -2886,6 +2924,23 @@ rb_threadptr_execute_interrupts(rb_thread_t *th, int blocking_timing)
+ 
+     if (th->ec->raised_flag) return ret;
+ 
++#ifdef RUBY_FUZZ_OP_BUDGET
++    if (UNLIKELY(rb_fuzz_budget_hit) &&
++        !(th->ec->interrupt_mask & PENDING_INTERRUPT_MASK) &&
++        th->ec->passed_block_handler == VM_BLOCK_HANDLER_NONE) {
++        rb_fuzz_budget_hit = 0;
++        if (++rb_fuzz_budget_trips >= 4) {
++            rb_fuzz_ops_remaining = 0;
++            _exit(0);
++        }
++        rb_fuzz_ops_remaining = 64;
++        VALUE exc = rb_obj_alloc(rb_eInterrupt);
++        rb_ivar_set(exc, idMesg, rb_str_new_cstr("fuzz op budget exceeded"));
++        rb_ivar_set(exc, idBt, Qnil);
++        rb_exc_raise(exc);
++    }
++#endif
++
+     /* Interrupts are checked at arbitrary points, including while a jump
+      * (break/next/redo/return/raise/throw) is being propagated.
+      * Save errinfo as the interrupt might run Ruby code that could clear it. */
+diff --git a/gc.c b/gc.c
+--- a/gc.c
++++ b/gc.c
+@@ -4439,6 +4439,13 @@ rb_global_variable(VALUE *var)
+ static VALUE
+ gc_start_internal(rb_execution_context_t *ec, VALUE self, VALUE full_mark, VALUE immediate_mark, VALUE immediate_sweep, VALUE compact, VALUE global)
+ {
++#ifdef RUBY_FUZZ_OP_BUDGET
++    extern int rb_fuzz_charge_ops(int64_t cost);
++    if (rb_fuzz_charge_ops(RTEST(compact) ? 4000 : 2000)) {
++        RUBY_VM_CHECK_INTS(ec);
++        return Qnil;
++    }
++#endif
+     rb_gc_impl_start(rb_gc_get_objspace(), RTEST(full_mark), RTEST(immediate_mark), RTEST(immediate_sweep), RTEST(compact), RTEST(global));
+ 
+     return Qnil;
+diff --git a/gc/default/default.c b/gc/default/default.c
+--- a/gc/default/default.c
++++ b/gc/default/default.c
+@@ -9082,6 +9082,13 @@ gc_start(rb_objspace_t *objspace, unsigned int reason)
+     objspace->flags.immediate_sweep = !!(reason & GPR_FLAG_IMMEDIATE_SWEEP);
+ 
+     if (ruby_gc_stressful) {
++#ifdef RUBY_FUZZ_OP_BUDGET
++        extern int rb_fuzz_charge_ops(int64_t cost);
++        if (rb_fuzz_charge_ops(500)) {
++            ruby_gc_stress_mode = Qfalse;
++            if (reason & GPR_FLAG_STRESS) return TRUE;
++        }
++#endif
+         int flag = FIXNUM_P(ruby_gc_stress_mode) ? FIX2INT(ruby_gc_stress_mode) : 0;
+ 
+         if ((flag & (1 << gc_stress_no_major)) == 0) {
+@@ -13316,5 +13323,11 @@ static VALUE
+ gc_compact(VALUE self)
+ {
++#ifdef RUBY_FUZZ_OP_BUDGET
++    extern int rb_fuzz_charge_ops(int64_t cost);
++    if (rb_fuzz_charge_ops(4000)) {
++        return Qnil;
++    }
++#endif
+     rb_objspace_t *objspace = rb_gc_get_objspace();
+     int full_marking_p = gc_config_full_mark_val;
+     gc_config_full_mark_set(TRUE);
+diff --git a/vm_core.h b/vm_core.h
+index cc31dc9..524a322 100644
+--- a/vm_core.h
++++ b/vm_core.h
+@@ -2361,6 +2361,15 @@ rb_vm_check_ints(rb_execution_context_t *ec)
+ 
+     VM_ASSERT(ec == rb_current_ec_noinline());
+ 
++#ifdef RUBY_FUZZ_OP_BUDGET
++    extern volatile int64_t rb_fuzz_ops_remaining;
++    extern volatile sig_atomic_t rb_fuzz_budget_hit;
++    if (rb_fuzz_ops_remaining > 0 && --rb_fuzz_ops_remaining == 0) {
++        rb_fuzz_budget_hit = 1;
++        RUBY_VM_SET_TIMER_INTERRUPT(ec);
++    }
++#endif
++
+     if (UNLIKELY(RUBY_VM_INTERRUPTED_ANY(ec))) {
+         rb_threadptr_execute_interrupts(rb_ec_thread_ptr(ec), 0);
+     }
+diff --git a/vm_dump.c b/vm_dump.c
+--- a/vm_dump.c
++++ b/vm_dump.c
+@@ -1384,5 +1384,8 @@ bool
+ rb_vm_bugreport(const void *ctx, FILE *errout)
+ {
++#ifdef RUBY_FUZZ_OP_BUDGET
++    if (getenv("__AFL_SHM_ID") != NULL) return false;
++#endif
+     const char *box_env = getenv("RUBY_BUGREPORT_BOX_ENV");
+     const char *cmd = getenv("RUBY_ON_BUG");
+     if (cmd) {

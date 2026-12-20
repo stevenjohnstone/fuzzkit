@@ -1,0 +1,1 @@
+[sprintf("%10d", 1), -(1 << 31), String.allocate.byteslice(0, 1)]

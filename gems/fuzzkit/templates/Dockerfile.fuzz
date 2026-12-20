@@ -1,0 +1,6 @@
+FROM ghcr.io/stevenjohnstone/fuzzkit:v0.1.0
+
+# Install any extra system libraries needed by your gem's C extensions:
+# RUN apt-get update && apt-get install -y --no-install-recommends libxml2-dev libexpat1-dev && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /work

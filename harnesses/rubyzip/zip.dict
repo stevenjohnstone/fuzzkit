@@ -1,0 +1,25 @@
+# ZIP archive signature & extra-field dictionary for AFL++
+
+"PK\x03\x04"
+"PK\x01\x02"
+"PK\x05\x06"
+"PK\x07\x08"
+"PK\x06\x06"
+"PK\x06\x07"
+"PK\x05\x05"
+
+# Extra field header IDs (little-endian)
+"\x01\x00"
+"\x01\x99"
+"\x0a\x00"
+"\x55\x54"
+"\x75\x78"
+"\x55\x58"
+
+# Compression / AES / traversal tokens
+"\x63\x00"
+"AE"
+"../"
+"..\\"
+"canary.txt"
+"/etc/passwd"

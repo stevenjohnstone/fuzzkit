@@ -1,0 +1,1 @@
+begin; raise; rescue; class C; end; retry; end

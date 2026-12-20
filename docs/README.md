@@ -1,0 +1,18 @@
+# `docs/` — Documentation & Media
+
+Deep-dive guides and README media assets:
+
+| Document | Topic |
+| :--- | :--- |
+| [`obstacle_course.md`](obstacle_course.md) | Verbatim before/after Prism AST instrumentation, autodict + CmpLog, IJON comment directives, and unified Ruby + C coverage. |
+| [`campaigns.md`](campaigns.md) | Catalog of built-in campaigns across Prism, CRuby, mruby, stdlib, and gems. |
+| [`container_runtime.md`](container_runtime.md) | Apple `container`, Docker, and Podman support, hermetic `ext4` volumes, benchmarks, and custom runtime adapters. |
+| [`architecture.md`](architecture.md) | Campaign DSL, `Shapes` plugin registry, manifest-driven coverage, and multi-island topologies. |
+| [`ruby_afl.md`](ruby_afl.md) | Embedded `:ruby_afl` architecture (CRuby + dynamic gem `.so`s + C oracles + ASan/UBSan/CmpLog/IJON). |
+| [`oss_fuzz.md`](oss_fuzz.md) | 3-stage onboarding guide from local harness & corpus to `google/oss-fuzz`. |
+| [`xml_differential_fuzzing.md`](xml_differential_fuzzing.md) | Star-topology XML differential fuzzing (`Ox`, `Nokogiri`, `REXML` vs. `libexpat`). |
+| [`differential_fuzzing.md`](differential_fuzzing.md) | Prism vs. `parse.y` diffing, `ISeq#disasm` & ZJIT HIR equivalence, and `known_issues.yml`. |
+| [`cruby_stability.md`](cruby_stability.md) | Diagnosing and fixing non-determinism in CRuby fuzzing targets. |
+| [`fuzz_triage_cheatsheet.md`](fuzz_triage_cheatsheet.md) | Quick reference for triage, minimization, clustering, and bisection. |
+
+Media: [`demo.gif`](demo.gif), [`monitor_demo.gif`](monitor_demo.gif), and [`report_demo.gif`](report_demo.gif).

@@ -1,0 +1,77 @@
+name: CI Checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  FUZZ_CONTAINER_RUNTIME: docker
+
+jobs:
+  static-checks:
+    name: Static Analysis, Schemas & Require Safety
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - uses: ruby/setup-ruby@d04e0ade5751d863a3a446549819cebffb0a6973 # v1.349.0
+        with:
+          ruby-version: "3.3"
+
+      - name: Install RuboCop
+        run: gem install --no-document rubocop
+
+      - name: Run repository linters, coding standards, topology & require checks
+        run: ruby bin/lint.rb --require-shellcheck --require-rubocop
+
+  unit-tests:
+    name: Host-Native Unit Tests (Ruby ${{ matrix.ruby }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        ruby: ["3.3", "4.0"]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - uses: ruby/setup-ruby@d04e0ade5751d863a3a446549819cebffb0a6973 # v1.349.0
+        with:
+          ruby-version: ${{ matrix.ruby }}
+
+      - name: Run host-native Minitest suite
+        run: |
+          ruby test/run.rb \
+            test/sankey_test.rb \
+            test/prism_diff_test.rb \
+            test/sanitizers_test.rb \
+            test/targets/build_and_cross_test.rb \
+            test/targets/campaign_commands_test.rb \
+            test/targets/claim_test.rb \
+            test/targets/container_runtime_test.rb \
+            test/targets/hermetic_workspace_test.rb \
+            test/targets/mruby_exec_test.rb \
+            test/targets/sync_and_patches_test.rb \
+            test/triage/ast_reducer_test.rb \
+            test/triage/cluster_test.rb \
+            test/triage/crash_explorer_test.rb \
+            test/triage/explain_test.rb \
+            test/triage/hir_equiv_test.rb \
+            test/triage/minimization_telemetry_test.rb \
+            test/triage/oracle_explain_test.rb \
+            test/triage/profiles_test.rb \
+            test/triage/repro_test.rb \
+            test/triage/retriage_match_test.rb \
+            test/triage/verify_test.rb
+          ruby -Igems/fuzzkit/lib gems/fuzzkit/test/fuzzkit_test.rb

@@ -1,0 +1,2 @@
+# shareable_constant_value: experimental_copy
+X = a: 1

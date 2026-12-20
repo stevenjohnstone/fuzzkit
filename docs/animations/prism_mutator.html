@@ -1,0 +1,806 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>libprismmutator :: TUI</title>
+<style>
+  :root {
+    --bg: #0c0e0d;
+    --panel: #101311;
+    --bar: #141816;
+    --border: #2c3630;
+    --border-hi: #48594f;
+    --text: #d6ddd8;
+    --muted: #728076;
+    --green: #5fd38d;
+    --cyan: #6cb6c2;
+    --amber: #e5b567;
+    --red: #e06c75;
+    --violet: #b794f4;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: "JetBrains Mono", "SF Mono", "Fira Code", ui-monospace, Menlo, Consolas, monospace;
+    padding: 8px;
+    font-size: 13.5px;
+  }
+
+  .tui-pane {
+    max-width: 940px;
+    margin: 0 auto;
+    border: 1px solid var(--border-hi);
+    background: var(--panel);
+  }
+
+  /* Top TUI tab bar */
+  .tui-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 10px 0 6px;
+    border-bottom: 1px solid var(--border);
+    background: var(--bar);
+    gap: 10px;
+    flex-wrap: wrap;
+    font-size: 12px;
+  }
+  .tab-list { display: flex; gap: 2px; flex-wrap: wrap; }
+  button.tab {
+    background: transparent;
+    border: 0;
+    color: var(--muted);
+    padding: 7px 11px;
+    cursor: pointer;
+    font-family: inherit;
+    font-size: 12px;
+    font-weight: 600;
+  }
+  button.tab .num { color: var(--border-hi); margin-right: 4px; }
+  button.tab:hover { color: var(--text); background: #191f1c; }
+  button.tab.active { color: #0c0e0d; background: var(--green); }
+  button.tab.active.havoc { color: #0c0e0d; background: var(--red); }
+  button.tab.active.proto { color: #0c0e0d; background: var(--amber); }
+  button.tab.active.repair { color: #0c0e0d; background: var(--cyan); }
+  button.tab.active .num { color: #0c0e0d; }
+
+  .tui-meta {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 4px 0;
+  }
+  .valid-tag {
+    color: var(--green);
+    font-weight: 700;
+    transition: background 0.15s ease, color 0.15s ease;
+    padding: 0 5px;
+  }
+  .valid-tag.pulse { background: var(--green); color: #0c0e0d; }
+  .valid-tag.err   { background: var(--red); color: #0c0e0d; }
+  .valid-tag.warn  { background: var(--amber); color: #0c0e0d; }
+  .step-counter { color: var(--amber); font-weight: 700; }
+
+  /* Status strip */
+  .op-bar {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 7px 12px;
+    border-bottom: 1px dashed var(--border);
+    background: #0d100e;
+    min-height: 38px;
+    flex-wrap: wrap;
+    font-size: 12.5px;
+  }
+  .phase-badge {
+    font-weight: 700;
+    padding: 1px 7px;
+    min-width: 74px;
+    text-align: center;
+    letter-spacing: 0.04em;
+  }
+  .phase-badge.seed    { background: #222925; color: var(--muted); }
+  .phase-badge.target  { background: var(--amber); color: #0c0e0d; }
+  .phase-badge.applied { background: var(--green); color: #0c0e0d; }
+  .phase-badge.broken  { background: var(--red); color: #0c0e0d; }
+
+  .op-tag { font-weight: 700; }
+  .op-tag.cat-syntax   { color: var(--cyan); }
+  .op-tag.cat-semantic { color: var(--violet); }
+  .op-tag.cat-torture  { color: var(--amber); }
+  .op-tag.cat-shrink   { color: var(--green); }
+  .op-tag.cat-havoc    { color: var(--red); }
+  .op-tag.cat-proto    { color: var(--amber); }
+  .op-tag.cat-repair   { color: var(--cyan); }
+  .op-tag.cat-seed     { color: var(--muted); }
+  .op-sep { color: var(--border-hi); }
+  .op-desc { color: var(--text); }
+
+  /* Code viewport */
+  .code-stage {
+    padding: 16px 14px 14px;
+    min-height: 340px;
+    background: #0a0c0b;
+    overflow-x: auto;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    gap: 12px;
+  }
+  .code-lines {
+    width: 100%;
+    font-size: 14.5px;
+    line-height: 1.72;
+  }
+  .code-line {
+    display: flex;
+    align-items: baseline;
+    white-space: pre;
+    min-height: 1.72em;
+  }
+  .ln {
+    width: 34px;
+    flex-shrink: 0;
+    text-align: right;
+    padding-right: 12px;
+    margin-right: 12px;
+    border-right: 1px solid #1e2521;
+    color: #46544b;
+    user-select: none;
+    font-size: 12.5px;
+  }
+  .lc { flex: 1; color: var(--text); }
+
+  /* Syntax colors */
+  .tok-kw  { color: #b794f4; }
+  .tok-num { color: #e5b567; }
+  .tok-str { color: #6cb6c2; }
+  .tok-sym { color: #7cc4cf; }
+  .tok-cmt { color: #6c7a70; }
+  .tok-con { color: #8ab4c9; }
+
+  /* Crisp TUI span highlights */
+  .hl-target {
+    background: rgba(229, 181, 103, 0.24);
+    outline: 1px solid var(--amber);
+    color: #fff4d6;
+    animation: blinkTarget 0.75s steps(2, start) infinite;
+  }
+  .hl-target span { color: #fff4d6; }
+  @keyframes blinkTarget {
+    0%   { background: rgba(229, 181, 103, 0.28); }
+    100% { background: rgba(229, 181, 103, 0.12); }
+  }
+
+  .hl-caret {
+    background: var(--amber);
+    color: #0c0e0d;
+    font-weight: 700;
+    padding: 0 5px;
+    margin-right: 4px;
+    font-size: 12px;
+  }
+
+  .hl-applied {
+    background: rgba(95, 211, 141, 0.24);
+    outline: 1px solid var(--green);
+    color: #e6ffef;
+  }
+  .hl-applied span { color: #e6ffef; }
+
+  .hl-broken {
+    background: rgba(224, 108, 117, 0.28);
+    outline: 1px solid var(--red);
+    color: #ffe4e6;
+  }
+  .hl-broken span { color: #ffe4e6; }
+
+  .err-banner {
+    display: none;
+    border: 1px solid var(--red);
+    background: rgba(224, 108, 117, 0.12);
+    color: var(--red);
+    padding: 6px 10px;
+    font-size: 12px;
+  }
+  .err-banner.show { display: block; }
+  .err-banner.warn {
+    border-color: var(--amber);
+    background: rgba(229, 181, 103, 0.12);
+    color: var(--amber);
+  }
+
+  /* TUI progress strip */
+  .progress-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 7px 12px;
+    border-top: 1px solid var(--border);
+    background: #0d100e;
+    font-size: 12px;
+  }
+  .progress-label { color: var(--muted); white-space: nowrap; }
+  .timeline {
+    flex: 1;
+    display: grid;
+    gap: 3px;
+  }
+  .pip {
+    height: 10px;
+    background: #181e1a;
+    border: 1px solid #26302a;
+    cursor: pointer;
+  }
+  .pip:hover { border-color: var(--green); }
+  .pip.done.cat-seed     { background: #3b463f; border-color: #4f5e54; }
+  .pip.done.cat-syntax   { background: rgba(108, 182, 194, 0.45); border-color: var(--cyan); }
+  .pip.done.cat-semantic { background: rgba(183, 148, 244, 0.45); border-color: var(--violet); }
+  .pip.done.cat-torture  { background: rgba(229, 181, 103, 0.45); border-color: var(--amber); }
+  .pip.done.cat-shrink   { background: rgba(95, 211, 141, 0.45);  border-color: var(--green); }
+  .pip.done.cat-havoc    { background: rgba(224, 108, 117, 0.45); border-color: var(--red); }
+  .pip.done.cat-proto    { background: rgba(229, 181, 103, 0.45); border-color: var(--amber); }
+  .pip.done.cat-repair   { background: rgba(108, 182, 194, 0.45); border-color: var(--cyan); }
+  .pip.active            { background: var(--amber); border-color: #fff4d6; }
+  .pip.active.applied    { background: var(--green); border-color: #e6ffef; }
+  .pip.active.broken     { background: var(--red); border-color: #ffe4e6; }
+
+  /* Bottom TUI keybind bar */
+  .keybar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 6px 12px;
+    border-top: 1px solid var(--border);
+    background: var(--bar);
+    gap: 10px;
+    flex-wrap: wrap;
+    font-size: 12px;
+  }
+  .keys { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+  button.kbtn {
+    background: transparent;
+    border: 0;
+    color: var(--muted);
+    font-family: inherit;
+    font-size: 12px;
+    cursor: pointer;
+    padding: 2px 4px;
+  }
+  button.kbtn .k { color: var(--green); font-weight: 700; margin-right: 4px; }
+  button.kbtn:hover { color: var(--text); background: #1d2420; }
+  .legend {
+    display: flex;
+    gap: 10px;
+    color: var(--muted);
+    font-size: 11.5px;
+  }
+  .legend .c-syn { color: var(--cyan); }
+  .legend .c-sem { color: var(--violet); }
+  .legend .c-tor { color: var(--amber); }
+  .legend .c-shr { color: var(--green); }
+</style>
+</head>
+<body>
+  <div class="tui-pane">
+    <div class="tui-header">
+      <div class="tab-list">
+        <button class="tab active" data-mode="0"><span class="num">[1]</span>prism ast</button>
+        <button class="tab" data-mode="1"><span class="num">[2]</span>prism ast + havoc</button>
+        <button class="tab" data-mode="2"><span class="num">[3]</span>byte havoc</button>
+        <button class="tab" data-mode="3"><span class="num">[4]</span>mruby proto</button>
+      </div>
+      <div class="tui-meta">
+        <span class="valid-tag" id="validBadge">[OK] prism</span>
+        <span class="step-counter" id="stepCounter">00/20</span>
+      </div>
+    </div>
+
+    <div class="op-bar">
+      <span class="phase-badge seed" id="phasePill">SEED</span>
+      <span class="op-tag cat-seed" id="opTag">[initial]</span>
+      <span class="op-sep">&boxv;</span>
+      <span class="op-desc" id="opDesc">Starting from a minimal 6-line Ruby seed.</span>
+    </div>
+
+    <div class="code-stage">
+      <div class="code-lines" id="codeLines"></div>
+      <div class="err-banner" id="errBanner"></div>
+    </div>
+
+    <div class="progress-row">
+      <span class="progress-label" id="chainLbl">CHAIN</span>
+      <div class="timeline" id="timeline"></div>
+    </div>
+
+    <div class="keybar">
+      <div class="keys">
+        <button class="kbtn" id="btnPlay"><span class="k">[space]</span><span id="playLbl">pause</span></button>
+        <button class="kbtn" id="btnPrev"><span class="k">[&larr;]</span>prev</button>
+        <button class="kbtn" id="btnNext"><span class="k">[&rarr;]</span>next</button>
+        <button class="kbtn" id="btnRestart"><span class="k">[r]</span>restart</button>
+        <button class="kbtn" id="btnSpeed"><span class="k">[s]</span><span id="speedLbl">1x</span></button>
+      </div>
+      <div class="legend" id="legend">
+        <span><b class="c-syn">&block;</b> syntax</span>
+        <span><b class="c-sem">&block;</b> semantic</span>
+        <span><b class="c-tor">&block;</b> torture</span>
+        <span><b class="c-shr">&block;</b> shrink</span>
+      </div>
+    </div>
+  </div>
+
+<script>
+const SEED = `def calc(x)
+  arr = [1, 2, 3]
+  arr.map { |n| n + x }
+end
+
+calc(10)`;
+
+const PRISM_MUTATIONS = [
+  { op: 'int_boundary', cat: 'syntax', desc: 'Replace integer literal with 32-bit signed boundary', find: '10', replace: '0x7fffffff' },
+  { op: 'sem_array_chain', cat: 'semantic', desc: 'Chain typed Array stdlib method onto SEM_ARRAY literal', find: '[1, 2, 3]', replace: '[1, 2, 3].rotate(1)' },
+  { op: 'delim_pair', cat: 'syntax', desc: 'Toggle matched block delimiters { ... } to do ... end', find: '{ |n| n + x }', replace: 'do |n| n + x end' },
+  { op: 'tok_call_op', cat: 'syntax', desc: 'Flip call operator . to safe navigation &.', find: 'arr.map', replace: 'arr&.map' },
+  { op: 'def_opt_param', cat: 'syntax', desc: 'Turn required parameter into optional parameter with default value', find: 'def calc(x)', replace: 'def calc(x = 1)' },
+  { op: 'tok_assign_op', cat: 'syntax', desc: 'Flip assignment operator = to conditional ||=', find: 'arr = ', replace: 'arr ||= ' },
+  { op: 'sem_int_chain', cat: 'semantic', desc: 'Chain typed Integer stdlib method .pow(3, 7) onto receiver', find: 'n + x', replace: 'n.pow(3, 7) + x' },
+  { op: 'wrap_rescue', cat: 'syntax', desc: 'Wrap statement in begin .. rescue .. end', find: '  arr&.map do |n| n.pow(3, 7) + x end', replace: '  begin\n    arr&.map do |n| n.pow(3, 7) + x end\n  rescue => e\n    e.message\n  end' },
+  { op: 'sem_string_chain', cat: 'semantic', desc: 'Chain typed String stdlib method .byteslice(0, 2) onto message', find: 'e.message', replace: 'e.message.byteslice(0, 2)' },
+  { op: 'sem_range_splice', cat: 'semantic', desc: 'Replace array literal with Range#step expression', find: '[1, 2, 3]', replace: '(1..5).step(2).to_a' },
+  { op: 'tok_dot2_dot3', cat: 'syntax', desc: 'Flip inclusive range .. to exclusive range ...', find: '1..5', replace: '1...5' },
+  { op: 'torture_gc', cat: 'torture', desc: 'Inject GC.start inside hot block to stress moving GC & barriers', insertBefore: 'n.pow(3, 7)', insertLabel: '+GC', replace: 'GC.start; ' },
+  { op: 'subtree_crossover', cat: 'semantic', desc: 'Splice pattern-matching case/in subtree from donor corpus input', find: 'e.message.byteslice(0, 2)', replace: 'case e; in StandardError; %w[a b] end' },
+  { op: 'tok_percent_open', cat: 'syntax', desc: 'Flip %w[...] word array to %I[...] interpolated symbol array', find: '%w[a b]', replace: '%I[a #{x}]' },
+  { op: 'sem_universal_chain', cat: 'semantic', desc: 'Chain universal .tap { GC.start } onto expression', find: '.rotate(1)', replace: '.rotate(1).tap { GC.start }' },
+  { op: 'wrap_times', cat: 'torture', desc: 'Wrap call site in 3.times loop to warm inline caches / JIT', find: 'calc(0x7fffffff)', replace: '3.times { |i| calc(0x7fffffff) }' },
+  { op: 'wrap_guard', cat: 'syntax', desc: 'Attach conditional modifier guard to call expression', find: 'calc(0x7fffffff)', replace: 'calc(0x7fffffff) if i > 0' },
+  { op: 'tok_if_unless', cat: 'syntax', desc: 'Flip modifier keyword if to unless', find: 'if i > 0', replace: 'unless i > 0' },
+  { op: 'wrap_ensure', cat: 'torture', desc: 'Insert ensure cleanup clause into begin..rescue block', insertBefore: '  end\nend', insertLabel: '+ensure', replace: '  ensure\n    arr&.clear\n' },
+  { op: 'ast_shrink', cat: 'shrink', desc: 'Shrink redundant method chain to keep corpus inputs compact', find: '.step(2).to_a.rotate(1).tap { GC.start }', replace: '.to_a.rotate(1)' }
+];
+
+const HAVOC_MUTATIONS = [
+  {
+    op: 'bitflip 1/1', cat: 'havoc',
+    desc: 'Flip 1 bit in byte 1 ("e" 0x65 -> "d" 0x64)',
+    find: 'def', replace: 'ddf',
+    err: 'SyntaxError: line 1: unexpected local variable "calc", expecting end-of-input  (0 VM edges)'
+  },
+  {
+    op: 'arith_8 (-1)', cat: 'havoc',
+    desc: 'Decrement closing bracket "]" (0x5d -> "\\\\")',
+    find: ']', replace: '\\',
+    err: 'SyntaxError: line 2: unexpected backslash; expected "]" to close array  (0 VM edges)'
+  },
+  {
+    op: 'havoc_overwrite', cat: 'havoc',
+    desc: 'Overwrite 2 bytes with interesting_16 (0x7fff) inside block',
+    find: '|n|', replace: '\\x7f\\xff|',
+    err: 'SyntaxError: line 3: invalid multibyte char (UTF-8) in lexer  (0 VM edges)'
+  },
+  {
+    op: 'havoc_delete', cat: 'havoc',
+    desc: 'Delete 4-byte chunk across "end" keyword',
+    find: 'end\n', replace: '',
+    err: 'SyntaxError: line 5: unexpected end-of-input, expecting "end"  (0 VM edges)'
+  },
+  {
+    op: 'havoc_splice', cat: 'havoc',
+    desc: 'Splice random bytes into call argument',
+    find: 'calc(10)', replace: 'ca\\x00c(1@$',
+    err: 'SyntaxError: line 5: NUL byte + unexpected "$" in lexer  (0 VM edges)'
+  }
+];
+
+const PROTO_SEED = `v0 = 1
+if (v0 != 0)
+  [1, 2].rotate
+else
+  Math.sin(Math::PI)
+end`;
+
+const PROTO_MUTATIONS = [
+  {
+    op: 'proto_binop', cat: 'proto',
+    desc: 'Mutate AssignmentStatement Rvalue to BinaryOp::ADD',
+    find: 'v0 = 1', replace: 'v0 = (1 + 42)'
+  },
+  {
+    op: 'proto_array', cat: 'proto',
+    desc: 'Swap Array::ROTATE for Array::COMPACT on flat uint32/bool literal',
+    find: '[1, 2].rotate', replace: '[1, 2, true].compact'
+  },
+  {
+    op: 'proto_math', cat: 'proto',
+    desc: 'Swap MathOps::SIN(PI) for MathOps::SQRT(E)',
+    find: 'Math.sin(Math::PI)', replace: 'Math.sqrt(Math::E)'
+  },
+  {
+    op: 'proto_time', cat: 'proto',
+    desc: 'Append BuiltinFuncs::Time(AT, uint32) statement',
+    insertBefore: 'else', insertLabel: '+Time',
+    replace: '  Time.at(12345)\n'
+  },
+  {
+    op: 'proto_objspace', cat: 'proto',
+    desc: 'Append ObjectSpace.count_objects (strings stripped by removeSpecial)',
+    insertBefore: 'end', insertLabel: '+OS',
+    replace: '  ObjectSpace.count_objects({"k" => "v"})\n'
+  }
+];
+
+function buildStates(mutations, seedCode = SEED, seedDesc = 'Starting from the exact same 6-line Ruby seed.') {
+  const states = [{ code: seedCode, op: 'initial', cat: 'seed', desc: seedDesc }];
+  for (const m of mutations) {
+    const prev = states[states.length - 1].code;
+    let start, end, next;
+    if (m.insertBefore !== undefined) {
+      start = prev.indexOf(m.insertBefore);
+      if (start === -1) throw new Error('insertBefore not found: ' + m.insertBefore);
+      end = start;
+      next = prev.slice(0, start) + m.replace + prev.slice(start);
+    } else {
+      start = prev.indexOf(m.find);
+      if (start === -1) throw new Error('find not found: ' + m.find);
+      end = start + m.find.length;
+      next = prev.slice(0, start) + m.replace + prev.slice(end);
+    }
+    states.push({
+      ...m,
+      prevCode: prev,
+      code: next,
+      targetStart: start,
+      targetEnd: end,
+      appliedStart: start,
+      appliedEnd: start + m.replace.length
+    });
+  }
+  return states;
+}
+
+const REPAIR_MUTATIONS = [
+  {
+    op: 'havoc: bitflip', cat: 'havoc', broken: true,
+    desc: 'AFL++ havoc flips 1 bit ("def" -> "ddf"); Prism still parses & flags span 0..3',
+    find: 'def', replace: 'ddf',
+    err: 'Prism error_span[0..3]: unexpected identifier "ddf" -> handed to libprismmutator repair'
+  },
+  {
+    op: 'prism: repair_span', cat: 'repair',
+    desc: 'libprismmutator heals error_span[0..3] back to valid def + default arg',
+    find: 'ddf calc(x)', replace: 'def calc(x = 1)'
+  },
+  {
+    op: 'havoc: delete', cat: 'havoc', broken: true,
+    desc: 'AFL++ havoc deletes "]" from array literal; Prism flags unclosed ArrayNode',
+    find: '[1, 2, 3]', replace: '[1, 2, 3',
+    err: 'Prism error_span: expected "]" to close array -> handed to libprismmutator repair'
+  },
+  {
+    op: 'prism: repair_span', cat: 'repair',
+    desc: 'libprismmutator closes ArrayNode and chains typed .rotate(1)',
+    find: '[1, 2, 3', replace: '[1, 2, 3].rotate(1)'
+  },
+  {
+    op: 'havoc: overwrite', cat: 'havoc', broken: true,
+    desc: 'AFL++ havoc corrupts block param "|n|" -> "|$"; Prism flags error span',
+    find: '|n|', replace: '|$',
+    err: 'Prism error_span: unexpected "$" in block parameters -> handed to libprismmutator repair'
+  },
+  {
+    op: 'prism: repair_span', cat: 'repair',
+    desc: 'libprismmutator repairs block params and injects GC.start torture call',
+    find: '{ |$ n + x }', replace: '{ |n| GC.start; n + x }'
+  }
+];
+
+const MODE_STATES = [
+  buildStates(PRISM_MUTATIONS),
+  buildStates(REPAIR_MUTATIONS, SEED, 'AFL++ byte havoc breaks syntax; error-tolerant Prism locates & repairs the span.'),
+  buildStates(HAVOC_MUTATIONS),
+  buildStates(PROTO_MUTATIONS, PROTO_SEED, 'Cannot ingest def calc(x): ruby.proto only generates its own 5-stmt subset.')
+];
+
+const KEYWORDS = new Set([
+  'def','end','begin','rescue','ensure','case','in','if','unless','do','while','until','class','module','return'
+]);
+
+function escapeHtml(s) {
+  return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
+function highlightRubyFragment(text) {
+  const re = /(#[^\n]*|%[wWiI]\[[^\]]*\]|:[a-zA-Z_]\w*|0x[0-9a-fA-F]+|\b\d+\b|\b[A-Z][A-Za-z0-9_]*\b|\b[a-z_][a-zA-Z0-9_]*\b)/g;
+  let out = '', last = 0, m;
+  while ((m = re.exec(text)) !== null) {
+    if (m.index > last) out += escapeHtml(text.slice(last, m.index));
+    const tok = m[0];
+    let cls = null;
+    if (tok[0] === '#') cls = 'tok-cmt';
+    else if (tok[0] === '%') cls = 'tok-str';
+    else if (tok[0] === ':') cls = 'tok-sym';
+    else if (/^(0x|\d)/.test(tok)) cls = 'tok-num';
+    else if (/^[A-Z]/.test(tok)) cls = 'tok-con';
+    else if (KEYWORDS.has(tok)) cls = 'tok-kw';
+    out += cls ? `<span class="${cls}">${escapeHtml(tok)}</span>` : escapeHtml(tok);
+    last = re.lastIndex;
+  }
+  if (last < text.length) out += escapeHtml(text.slice(last));
+  return out;
+}
+
+function renderCode(code, hiStart, hiEnd, hiClass, caretLabel) {
+  const lines = code.split('\n');
+  let offset = 0;
+  let html = '';
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const lineStart = offset;
+    const lineEnd = offset + line.length;
+    offset = lineEnd + 1;
+
+    let lineHtml = '';
+    if (hiClass && hiStart === hiEnd && hiStart >= lineStart && hiStart <= lineEnd) {
+      const rel = hiStart - lineStart;
+      lineHtml = highlightRubyFragment(line.slice(0, rel))
+        + `<span class="hl-caret">${escapeHtml(caretLabel || '+ins')}</span>`
+        + highlightRubyFragment(line.slice(rel));
+    } else if (hiClass && hiEnd > lineStart && hiStart < lineEnd) {
+      const s = Math.max(0, hiStart - lineStart);
+      const e = Math.min(line.length, hiEnd - lineStart);
+      const before = line.slice(0, s);
+      const mid = line.slice(s, e);
+      const after = line.slice(e);
+      const leadWs = (hiStart < lineStart) ? (mid.match(/^\s*/)[0]) : '';
+      const inner = mid.slice(leadWs.length);
+      lineHtml = highlightRubyFragment(before + leadWs)
+        + (inner.length ? `<span class="${hiClass}">${highlightRubyFragment(inner)}</span>` : '')
+        + highlightRubyFragment(after);
+    } else {
+      lineHtml = highlightRubyFragment(line);
+    }
+
+    const ln = String(i + 1).padStart(2, ' ');
+    html += `<div class="code-line"><span class="ln">${ln}</span><span class="lc">${lineHtml || ' '}</span></div>`;
+  }
+  return html;
+}
+
+const timelineEl = document.getElementById('timeline');
+const codeLinesEl = document.getElementById('codeLines');
+const errBannerEl = document.getElementById('errBanner');
+const phasePillEl = document.getElementById('phasePill');
+const opTagEl = document.getElementById('opTag');
+const opDescEl = document.getElementById('opDesc');
+const stepCounterEl = document.getElementById('stepCounter');
+const validBadgeEl = document.getElementById('validBadge');
+const playLblEl = document.getElementById('playLbl');
+const speedLblEl = document.getElementById('speedLbl');
+const legendEl = document.getElementById('legend');
+
+let mode = 0; // 0 = prism ast, 1 = raw byte havoc
+let stepIdx = 0;
+let phase = 'seed';
+let playing = true;
+let speed = 1;
+let phaseElapsed = 0;
+let lastTs = performance.now();
+
+function rebuildTimeline() {
+  const states = MODE_STATES[mode];
+  timelineEl.innerHTML = '';
+  timelineEl.style.gridTemplateColumns = `repeat(${states.length}, 1fr)`;
+  states.forEach((st, idx) => {
+    const pip = document.createElement('div');
+    pip.className = `pip cat-${st.cat}`;
+    pip.title = idx === 0 ? '00: seed' : `${String(idx).padStart(2,'0')}: ${st.op}: ${st.desc}`;
+    pip.addEventListener('click', () => {
+      stepIdx = idx;
+      phase = idx === 0 ? 'seed' : 'target';
+      phaseElapsed = 0;
+      render();
+    });
+    timelineEl.appendChild(pip);
+  });
+}
+
+function selectMode(m) {
+  mode = m;
+  stepIdx = 0;
+  phase = 'seed';
+  phaseElapsed = 0;
+  document.querySelectorAll('.tab').forEach(b => {
+    const active = Number(b.dataset.mode) === m;
+    b.classList.toggle('active', active);
+    b.classList.toggle('repair', active && m === 1);
+    b.classList.toggle('havoc', active && m === 2);
+    b.classList.toggle('proto', active && m === 3);
+  });
+  legendEl.style.visibility = m === 0 ? 'visible' : 'hidden';
+  rebuildTimeline();
+  render();
+}
+
+function phaseDuration() {
+  const maxStep = MODE_STATES[mode].length - 1;
+  if (phase === 'seed') return 1200 / speed;
+  if (phase === 'target') return 1100 / speed;
+  if (phase === 'applied') return (stepIdx === maxStep ? 2200 : 1250) / speed;
+  return 1200 / speed;
+}
+
+function render() {
+  const states = MODE_STATES[mode];
+  const maxStep = states.length - 1;
+  const st = states[stepIdx];
+  const isRepair = (mode === 1);
+  const isHavoc = (mode === 2);
+  const isProto = (mode === 3);
+  const stepBreaks = isHavoc || (isRepair && !!st.broken);
+  const prevWasBroken = (isHavoc && stepIdx > 1) || (isRepair && stepIdx > 0 && !!states[stepIdx - 1].broken);
+  const protoWarn = 'UNREACHABLE in ruby.proto: def, class, super, blocks/yield, rescue/ensure, loops, Regexp, heredocs, GC, real .rb seeds';
+
+  stepCounterEl.textContent = `${String(stepIdx).padStart(2, '0')}/${String(maxStep).padStart(2, '0')}`;
+  opTagEl.textContent = `[${st.op}]`;
+  opTagEl.className = `op-tag cat-${st.cat}`;
+  opDescEl.textContent = st.desc;
+
+  if (stepIdx === 0) {
+    phasePillEl.textContent = 'SEED';
+    phasePillEl.className = 'phase-badge seed';
+    validBadgeEl.textContent = isProto ? '[TINY SUBSET]' : '[OK] prism';
+    validBadgeEl.className = isProto ? 'valid-tag warn' : 'valid-tag';
+    if (isProto) {
+      errBannerEl.textContent = protoWarn;
+      errBannerEl.className = 'err-banner show warn';
+    } else {
+      errBannerEl.className = 'err-banner';
+    }
+    codeLinesEl.innerHTML = renderCode(st.code, -1, -1, null);
+  } else if (phase === 'target') {
+    phasePillEl.textContent = isRepair && !st.broken ? 'ERR SPAN' : 'TARGET';
+    phasePillEl.className = 'phase-badge target';
+    if (prevWasBroken) {
+      validBadgeEl.textContent = '[ERR] SyntaxError';
+      validBadgeEl.className = 'valid-tag err';
+    } else if (isProto) {
+      validBadgeEl.textContent = '[TINY SUBSET]';
+      validBadgeEl.className = 'valid-tag warn';
+    } else {
+      validBadgeEl.textContent = '[OK] prism';
+      validBadgeEl.className = 'valid-tag';
+    }
+    if (isProto) {
+      errBannerEl.textContent = protoWarn;
+      errBannerEl.className = 'err-banner show warn';
+    } else {
+      errBannerEl.className = 'err-banner';
+    }
+    codeLinesEl.innerHTML = renderCode(st.prevCode, st.targetStart, st.targetEnd, 'hl-target', st.insertLabel);
+  } else {
+    if (stepBreaks) {
+      phasePillEl.textContent = 'BROKEN';
+      phasePillEl.className = 'phase-badge broken';
+      validBadgeEl.textContent = '[ERR] SyntaxError';
+      validBadgeEl.className = 'valid-tag err';
+      errBannerEl.textContent = st.err;
+      errBannerEl.className = 'err-banner show';
+      codeLinesEl.innerHTML = renderCode(st.code, st.appliedStart, st.appliedEnd, 'hl-broken');
+    } else if (isProto) {
+      phasePillEl.textContent = 'APPLIED';
+      phasePillEl.className = 'phase-badge applied';
+      validBadgeEl.textContent = '[TINY SUBSET]';
+      validBadgeEl.className = 'valid-tag warn';
+      errBannerEl.textContent = protoWarn;
+      errBannerEl.className = 'err-banner show warn';
+      codeLinesEl.innerHTML = renderCode(st.code, st.appliedStart, st.appliedEnd, 'hl-applied');
+    } else {
+      phasePillEl.textContent = isRepair ? 'REPAIRED' : 'APPLIED';
+      phasePillEl.className = 'phase-badge applied';
+      validBadgeEl.textContent = isRepair ? '[REPAIRED OK]' : '[OK] prism';
+      validBadgeEl.className = 'valid-tag pulse';
+      setTimeout(() => validBadgeEl.classList.remove('pulse'), 220);
+      errBannerEl.className = 'err-banner';
+      codeLinesEl.innerHTML = renderCode(st.code, st.appliedStart, st.appliedEnd, 'hl-applied');
+    }
+  }
+
+  const pips = timelineEl.children;
+  for (let i = 0; i < pips.length; i++) {
+    const p = pips[i];
+    p.classList.remove('done', 'active', 'applied', 'broken');
+    if (i < stepIdx) p.classList.add('done');
+    else if (i === stepIdx) {
+      p.classList.add('active');
+      if (phase === 'applied') p.classList.add(stepBreaks ? 'broken' : 'applied');
+    }
+  }
+}
+
+function advancePhase() {
+  const maxStep = MODE_STATES[mode].length - 1;
+  if (stepIdx === 0) {
+    stepIdx = 1;
+    phase = 'target';
+  } else if (phase === 'target') {
+    phase = 'applied';
+  } else {
+    if (stepIdx < maxStep) {
+      stepIdx++;
+      phase = 'target';
+    } else {
+      stepIdx = 0;
+      phase = 'seed';
+    }
+  }
+  phaseElapsed = 0;
+  render();
+}
+
+function stepBackward() {
+  const maxStep = MODE_STATES[mode].length - 1;
+  if (stepIdx === 0) {
+    stepIdx = maxStep;
+    phase = 'applied';
+  } else if (phase === 'applied') {
+    phase = 'target';
+  } else {
+    stepIdx--;
+    phase = stepIdx === 0 ? 'seed' : 'applied';
+  }
+  phaseElapsed = 0;
+  render();
+}
+
+function tick(now) {
+  const dt = Math.min(100, now - lastTs);
+  lastTs = now;
+  if (playing) {
+    phaseElapsed += dt;
+    if (phaseElapsed >= phaseDuration()) advancePhase();
+  }
+  requestAnimationFrame(tick);
+}
+
+document.querySelectorAll('.tab').forEach(b => b.addEventListener('click', () => selectMode(Number(b.dataset.mode))));
+document.getElementById('btnPlay').addEventListener('click', () => {
+  playing = !playing;
+  playLblEl.textContent = playing ? 'pause' : 'play';
+});
+document.getElementById('btnNext').addEventListener('click', () => {
+  playing = false; playLblEl.textContent = 'play'; advancePhase();
+});
+document.getElementById('btnPrev').addEventListener('click', () => {
+  playing = false; playLblEl.textContent = 'play'; stepBackward();
+});
+document.getElementById('btnRestart').addEventListener('click', () => {
+  stepIdx = 0; phase = 'seed'; phaseElapsed = 0; playing = true; playLblEl.textContent = 'pause'; render();
+});
+document.getElementById('btnSpeed').addEventListener('click', () => {
+  speed = speed === 1 ? 2 : (speed === 2 ? 0.5 : 1);
+  speedLblEl.textContent = `${speed}x`;
+});
+
+window.addEventListener('keydown', (e) => {
+  if (e.code === 'Space') { e.preventDefault(); document.getElementById('btnPlay').click(); }
+  else if (e.code === 'ArrowRight') document.getElementById('btnNext').click();
+  else if (e.code === 'ArrowLeft') document.getElementById('btnPrev').click();
+  else if (e.key === 'r' || e.key === 'R') document.getElementById('btnRestart').click();
+  else if (e.key === 's' || e.key === 'S') document.getElementById('btnSpeed').click();
+  else if (e.key === '1') selectMode(0);
+  else if (e.key === '2') selectMode(1);
+  else if (e.key === '3') selectMode(2);
+  else if (e.key === '4') selectMode(3);
+});
+
+selectMode(0);
+requestAnimationFrame(tick);
+</script>
+</body>
+</html>

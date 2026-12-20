@@ -1,0 +1,361 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>bytecode_vm — TUI</title>
+<style>
+  :root {
+    --bg: #0c0e0d;
+    --panel: #101311;
+    --bar: #141816;
+    --border: #2c3630;
+    --border-hi: #48594f;
+    --text: #d6ddd8;
+    --muted: #728076;
+    --green: #5fd38d;
+    --cyan: #6cb6c2;
+    --amber: #e5b567;
+    --red: #e06c75;
+    --violet: #b794f4;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: "JetBrains Mono", "SF Mono", "Fira Code", ui-monospace, Menlo, Consolas, monospace;
+    padding: 8px;
+    font-size: 13px;
+  }
+  .tui-pane {
+    max-width: 940px;
+    margin: 0 auto;
+    border: 1px solid var(--border-hi);
+    background: var(--panel);
+  }
+  .tui-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 6px 12px;
+    border-bottom: 1px solid var(--border);
+    background: var(--bar);
+    font-size: 12.5px;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  .tui-title { color: var(--green); font-weight: 700; }
+  .tui-title span { color: var(--muted); font-weight: 400; }
+  .mode-tag { color: var(--amber); font-weight: 700; }
+
+  .stage {
+    padding: 14px;
+    background: #0a0c0b;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+  .sub-box {
+    border: 1px solid var(--border);
+    background: #0f1311;
+    position: relative;
+    padding: 14px 12px 10px;
+  }
+  .sub-box.hi-green { border-color: var(--green); }
+  .sub-box.hi-amber { border-color: var(--amber); }
+  .sub-title {
+    position: absolute;
+    top: -9px;
+    left: 10px;
+    background: #0a0c0b;
+    padding: 0 6px;
+    font-size: 11px;
+    font-weight: 700;
+    color: var(--muted);
+  }
+  .sub-box.hi-green .sub-title { color: var(--green); }
+  .sub-box.hi-amber .sub-title { color: var(--amber); }
+
+  /* Raw hex byte tape */
+  .hex-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+  }
+  .hex-cell {
+    width: 34px;
+    height: 30px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    border: 1px solid var(--border);
+    background: #0a0c0b;
+    color: var(--muted);
+    font-size: 12.5px;
+    font-weight: 700;
+  }
+  .hex-cell.done   { color: var(--text); border-color: #36433b; }
+  .hex-cell.pc     { background: var(--green); color: #0c0e0d; border-color: var(--green); }
+  .hex-cell.mutated { background: var(--amber); color: #0c0e0d; border-color: var(--amber); }
+
+  /* Two-column decode + output */
+  .cols {
+    display: grid;
+    grid-template-columns: 1fr 1.25fr;
+    gap: 12px;
+  }
+  @media (max-width: 600px) {
+    .cols { grid-template-columns: 1fr; }
+  }
+
+  .op-list {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    min-height: 158px;
+    font-size: 12px;
+  }
+  .op-line {
+    padding: 2px 6px;
+    color: var(--muted);
+    display: flex;
+    gap: 8px;
+  }
+  .op-line.done { color: var(--text); }
+  .op-line.cur  { background: rgba(95, 211, 141, 0.16); color: var(--green); font-weight: 700; }
+  .op-line.mut  { background: rgba(229, 181, 103, 0.20); color: var(--amber); font-weight: 700; }
+  .op-addr { color: #4a5950; }
+
+  .xml-out {
+    min-height: 158px;
+    font-size: 12.5px;
+    line-height: 1.55;
+    white-space: pre;
+    overflow-x: auto;
+    color: var(--text);
+  }
+  .x-tag  { color: var(--cyan); }
+  .x-attr { color: var(--amber); }
+  .x-new  { background: rgba(95, 211, 141, 0.22); color: #e6ffef; outline: 1px solid var(--green); }
+  .x-mut  { background: rgba(229, 181, 103, 0.22); color: #fff4d6; outline: 1px solid var(--amber); }
+
+  .status-line {
+    padding: 6px 10px;
+    border: 1px dashed var(--border);
+    background: #0d100e;
+    font-size: 12px;
+    color: var(--text);
+    display: flex;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .status-line .ok { color: var(--green); font-weight: 700; }
+  .status-line .mut { color: var(--amber); font-weight: 700; }
+
+  .keybar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 6px 12px;
+    border-top: 1px solid var(--border);
+    background: var(--bar);
+    gap: 10px;
+    flex-wrap: wrap;
+    font-size: 12px;
+  }
+  .keys { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+  button.kbtn {
+    background: transparent;
+    border: 0;
+    color: var(--muted);
+    font-family: inherit;
+    font-size: 12px;
+    cursor: pointer;
+    padding: 2px 4px;
+  }
+  button.kbtn .k { color: var(--green); font-weight: 700; margin-right: 4px; }
+  button.kbtn:hover { color: var(--text); background: #1d2420; }
+</style>
+</head>
+<body>
+  <div class="tui-pane">
+    <div class="tui-header">
+      <div class="tui-title">BytecodeVM <span>:: raw AFL++ bytes &rarr; well-formed XML</span></div>
+      <div class="mode-tag" id="modeTag">PASS 1 :: EXECUTE</div>
+    </div>
+
+    <div class="stage">
+      <div class="sub-box" id="hexBox">
+        <div class="sub-title" id="hexTitle">raw fuzzer input (12 bytes)</div>
+        <div class="hex-row" id="hexRow"></div>
+      </div>
+
+      <div class="cols">
+        <div class="sub-box">
+          <div class="sub-title">vm opcode decode</div>
+          <div class="op-list" id="opList"></div>
+        </div>
+        <div class="sub-box hi-green" id="xmlBox">
+          <div class="sub-title" id="xmlTitle">emitted xml (stack auto-closes tags)</div>
+          <div class="xml-out" id="xmlOut"></div>
+        </div>
+      </div>
+
+      <div class="status-line">
+        <span id="statusText">Decoding opcode stream...</span>
+        <span class="ok" id="validTag">[OK] well-formed XML</span>
+      </div>
+    </div>
+
+    <div class="keybar">
+      <div class="keys">
+        <button class="kbtn" id="btnPlay"><span class="k">[space]</span><span id="playLbl">pause</span></button>
+        <button class="kbtn" id="btnNext"><span class="k">[&rarr;]</span>step</button>
+        <button class="kbtn" id="btnFlip"><span class="k">[m]</span>toggle byte flip</button>
+        <button class="kbtn" id="btnSpeed"><span class="k">[s]</span><span id="speedLbl">1x</span></button>
+      </div>
+      <div style="color:var(--muted);font-size:11.5px">every byte flip stays valid</div>
+    </div>
+  </div>
+
+<script>
+// Two byte streams differing by ONE byte (byte index 4: 0x02 -> 0x05)
+const PROGRAMS = [
+  {
+    label: 'PASS 1 :: BASE INPUT',
+    mutIdx: -1,
+    bytes: ['01','00','03','01','02','04','01','02','04','00','00','00'],
+    ops: [
+      { b: [0,1], text: 'OPEN_TAG   <doc>',          xml: ['<doc>'] },
+      { b: [2,3], text: 'ADD_ATTR   id="1"',         xml: ['<doc id="1">'] },
+      { b: [4,5], text: 'OPEN_TAG   <item>',         xml: ['<doc id="1">', '  <item>'] },
+      { b: [6,7], text: 'TEXT       "ok"',           xml: ['<doc id="1">', '  <item>ok'] },
+      { b: [8,9], text: 'CLOSE_TAG  </item>',        xml: ['<doc id="1">', '  <item>ok</item>'] },
+      { b: [10,11], text: 'EOF        auto-close',   xml: ['<doc id="1">', '  <item>ok</item>', '</doc>'] }
+    ]
+  },
+  {
+    label: 'PASS 2 :: AFL++ FLIPPED BYTE [04] (02 -> 05)',
+    mutIdx: 4,
+    bytes: ['01','00','03','01','05','04','01','02','04','00','00','00'],
+    ops: [
+      { b: [0,1], text: 'OPEN_TAG   <doc>',              xml: ['<doc>'] },
+      { b: [2,3], text: 'ADD_ATTR   id="1"',             xml: ['<doc id="1">'] },
+      { b: [4,5], text: 'PI_NODE    <?xml-pi?>  [NEW!]', xml: ['<doc id="1">', '  <?xml-pi a="4"?>'], mutated: true },
+      { b: [6,7], text: 'CDATA      <![CDATA[ok]]>',     xml: ['<doc id="1">', '  <?xml-pi a="4"?>', '  <![CDATA[ok]]>'] },
+      { b: [8,9], text: 'ENTITY     &amp;#x00;',         xml: ['<doc id="1">', '  <?xml-pi a="4"?>', '  <![CDATA[ok]]>&#x00;'] },
+      { b: [10,11], text: 'EOF        auto-close',       xml: ['<doc id="1">', '  <?xml-pi a="4"?>', '  <![CDATA[ok]]>&#x00;', '</doc>'] }
+    ]
+  }
+];
+
+function esc(s) { return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
+
+let progIdx = 0;
+let pc = 0; // 0..ops.length-1
+let playing = true;
+let speed = 1;
+let elapsed = 0;
+let lastTs = performance.now();
+
+function render() {
+  const prog = PROGRAMS[progIdx];
+  const curOp = prog.ops[pc];
+
+  document.getElementById('modeTag').textContent = prog.label;
+  document.getElementById('hexBox').className = prog.mutIdx >= 0 ? 'sub-box hi-amber' : 'sub-box';
+  document.getElementById('hexTitle').textContent = prog.mutIdx >= 0
+    ? 'raw fuzzer input (byte [04] mutated by AFL++ havoc)'
+    : 'raw fuzzer input (12 bytes)';
+
+  // Render hex bytes
+  const doneMax = curOp.b[1];
+  document.getElementById('hexRow').innerHTML = prog.bytes.map((hex, i) => {
+    let cls = 'hex-cell';
+    if (i === prog.mutIdx) cls += ' mutated';
+    else if (i >= curOp.b[0] && i <= curOp.b[1]) cls += ' pc';
+    else if (i < curOp.b[0]) cls += ' done';
+    return `<div class="${cls}" title="offset 0x0${i.toString(16)}">${hex}</div>`;
+  }).join('');
+
+  // Render opcode list
+  document.getElementById('opList').innerHTML = prog.ops.map((op, i) => {
+    let cls = 'op-line';
+    if (i === pc) cls += op.mutated ? ' mut' : ' cur';
+    else if (i < pc) cls += ' done';
+    const marker = i === pc ? '>' : ' ';
+    return `<div class="${cls}"><span class="op-addr">${marker}0${op.b[0]}</span><span>${esc(op.text)}</span></div>`;
+  }).join('');
+
+  // Render emitted XML with latest line highlighted
+  const lines = curOp.xml;
+  document.getElementById('xmlOut').innerHTML = lines.map((line, i) => {
+    const isLatest = (i === lines.length - 1);
+    if (isLatest) {
+      const cls = curOp.mutated ? 'x-mut' : 'x-new';
+      return `<span class="${cls}">${esc(line)}</span>`;
+    }
+    return `<span class="x-tag">${esc(line)}</span>`;
+  }).join('\n');
+
+  document.getElementById('statusText').innerHTML = prog.mutIdx >= 0 && curOp.mutated
+    ? '<span class="mut">1-byte flip switched opcode 02 &rarr; 05 (valid PI node, zero syntax errors)</span>'
+    : `PC=0${curOp.b[0]}..0${curOp.b[1]} &rarr; ${esc(curOp.text.trim())}`;
+}
+
+function advance() {
+  const prog = PROGRAMS[progIdx];
+  if (pc < prog.ops.length - 1) {
+    pc++;
+  } else {
+    progIdx = (progIdx + 1) % PROGRAMS.length;
+    pc = 0;
+  }
+  elapsed = 0;
+  render();
+}
+
+function tick(now) {
+  const dt = Math.min(100, now - lastTs);
+  lastTs = now;
+  if (playing) {
+    elapsed += dt;
+    const isEnd = (pc === PROGRAMS[progIdx].ops.length - 1);
+    const dur = (isEnd ? 1800 : 950) / speed;
+    if (elapsed >= dur) advance();
+  }
+  requestAnimationFrame(tick);
+}
+
+document.getElementById('btnPlay').addEventListener('click', () => {
+  playing = !playing;
+  document.getElementById('playLbl').textContent = playing ? 'pause' : 'play';
+});
+document.getElementById('btnNext').addEventListener('click', () => {
+  playing = false;
+  document.getElementById('playLbl').textContent = 'play';
+  advance();
+});
+document.getElementById('btnFlip').addEventListener('click', () => {
+  progIdx = (progIdx + 1) % PROGRAMS.length;
+  pc = 0;
+  elapsed = 0;
+  render();
+});
+document.getElementById('btnSpeed').addEventListener('click', () => {
+  speed = speed === 1 ? 2 : (speed === 2 ? 0.5 : 1);
+  document.getElementById('speedLbl').textContent = `${speed}x`;
+});
+window.addEventListener('keydown', (e) => {
+  if (e.code === 'Space') { e.preventDefault(); document.getElementById('btnPlay').click(); }
+  else if (e.code === 'ArrowRight') document.getElementById('btnNext').click();
+  else if (e.key === 'm' || e.key === 'M') document.getElementById('btnFlip').click();
+  else if (e.key === 's' || e.key === 'S') document.getElementById('btnSpeed').click();
+});
+
+render();
+requestAnimationFrame(tick);
+</script>
+</body>
+</html>

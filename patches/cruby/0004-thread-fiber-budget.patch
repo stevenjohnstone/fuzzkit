@@ -1,0 +1,78 @@
+diff --git a/cont.c b/cont.c
+index 0000000..1111111 100644
+--- a/cont.c
++++ b/cont.c
+@@ -2531,9 +2531,32 @@
+     }
+ }
+ 
++#ifdef RUBY_FUZZ_OP_BUDGET
++static long rb_fuzz_fiber_limit = -1;
++static long rb_fuzz_fiber_count = 0;
++
++void
++rb_fuzz_set_fiber_budget(long limit)
++{
++    rb_fuzz_fiber_limit = limit;
++    rb_fuzz_fiber_count = 0;
++}
++#endif
++
+ static VALUE
+ fiber_initialize(VALUE self, VALUE proc, struct fiber_pool * fiber_pool, unsigned int blocking, VALUE storage)
+ {
++#ifdef RUBY_FUZZ_OP_BUDGET
++    if (rb_fuzz_fiber_limit == 0) {
++        rb_raise(rb_eFiberError, "Fiber disabled in cruby_exec");
++    }
++    if (rb_fuzz_fiber_limit > 0) {
++        if (__atomic_add_fetch(&rb_fuzz_fiber_count, 1, __ATOMIC_RELAXED) > rb_fuzz_fiber_limit) {
++            rb_raise(rb_eFiberError, "Fiber cap exceeded in cruby_exec");
++        }
++    }
++#endif
++
+     if (storage == Qundef || storage == Qtrue) {
+         // The default, inherit storage (dup) from the current fiber:
+         storage = inherit_fiber_storage();
+diff --git a/thread.c b/thread.c
+index 0000000..1111111 100644
+--- a/thread.c
++++ b/thread.c
+@@ -908,12 +908,36 @@
+ 
+ static void thread_specific_storage_alloc(rb_thread_t *th);
+ 
++#ifdef RUBY_FUZZ_OP_BUDGET
++static long rb_fuzz_thread_limit = -1;
++static long rb_fuzz_thread_count = 0;
++
++void
++rb_fuzz_set_thread_budget(long limit)
++{
++    rb_fuzz_thread_limit = limit;
++    rb_fuzz_thread_count = 0;
++}
++#endif
++
+ static VALUE
+ thread_create_core(VALUE thval, struct thread_create_params *params)
+ {
+     rb_execution_context_t *ec = GET_EC();
+     rb_thread_t *th = rb_thread_ptr(thval), *current_th = rb_ec_thread_ptr(ec);
+     int err;
++
++#ifdef RUBY_FUZZ_OP_BUDGET
++    if (params->type != thread_invoke_type_ractor_proc) {
++        if (rb_fuzz_thread_limit == 0) {
++            rb_raise(rb_eThreadError, "Thread disabled in cruby_exec");
++        }
++        if (rb_fuzz_thread_limit > 0 &&
++            __atomic_add_fetch(&rb_fuzz_thread_count, 1, __ATOMIC_RELAXED) > rb_fuzz_thread_limit) {
++            rb_raise(rb_eThreadError, "Thread cap exceeded in cruby_exec");
++        }
++    }
++#endif
+ 
+     thread_specific_storage_alloc(th);
+ 
