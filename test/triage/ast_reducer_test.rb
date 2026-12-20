@@ -105,4 +105,58 @@ class TriageAstReducerTest < Minitest::Test
       refute_includes reduced_body, "c = 3"
     end
   end
+
+  def test_header_bytes_zero_ast_reduce_and_metadata
+    skip "Prism stdlib not available" unless FuzzTriage::AstReducer.available?
+
+    require "tmpdir"
+    require_relative "../../triage/triage"
+
+    Dir.mktmpdir do |dir|
+      crash = File.join(dir, "raw.rb")
+      out = File.join(dir, "raw.astmin")
+      body = "a = 1\nwhile false do redo end\nc = 3\n"
+      File.binwrite(crash, body)
+
+      mod = Module.new do
+        include FuzzTriage::Minimizer
+        include FuzzTriage::MetadataBuilder
+        extend self
+
+        def resolve_topology_fuzzer(**)
+          { "shape" => "custom", "header_bytes" => 0 }
+        end
+
+        def run_testcase(_exe, path, symbolize: false) # rubocop:disable Lint/UnusedMethodArgument
+          data = File.binread(path)
+          if data.include?("redo")
+            ["thread 1 panic: successors() on empty block\n", true, false]
+          else
+            ["", false, false]
+          end
+        end
+      end
+
+      assert_equal 0, mod.header_bytes_for(executable: "/bin/true")
+      res = mod.ast_reduce_crash(crash, out, "/bin/true", 10)
+      assert_equal out, res
+      reduced = File.binread(out)
+      assert_equal "while false do redo end", reduced.strip
+      refute_includes reduced, "a = 1"
+      refute_includes reduced, "c = 3"
+
+      meta = mod.input_and_options_metadata(
+        out,
+        reason: "ABRT",
+        crash_output: "thread 1 panic: successors() on empty block\n",
+        raw_size_bytes: body.bytesize,
+        executable: "/bin/true",
+        fspec: { "shape" => "custom", "header_bytes" => 0 }
+      )
+      assert_equal [], meta.dig("input", "header_bytes")
+      assert_equal "", meta.dig("input", "header_hex")
+      assert_equal reduced.bytesize, meta.dig("input", "payload_size_bytes")
+      assert_includes meta.dig("input", "source_preview"), "while false do redo end"
+    end
+  end
 end

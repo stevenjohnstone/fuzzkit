@@ -166,17 +166,19 @@ module FuzzTriage
 
     COARSE_ONLY_REASONS = %w[stack-overflow allocation-size-too-big out-of-memory].freeze
 
-    def ast_reduce_crash(crash, out_path, executable, sig_lines, profile: nil, retries: 1)
+    def ast_reduce_crash(crash, out_path, executable, sig_lines, profile: nil, retries: 1, triage_dir: TESTCASES_DIR)
       return nil unless ENV.fetch("TRIAGE_AST_REDUCE", "1") != "0"
       return nil unless defined?(FuzzTriage::AstReducer) && FuzzTriage::AstReducer.available?
-      return nil unless File.exist?(crash) && File.size(crash) > 4
 
-      prof = profile || profile_for(executable: executable)
+      hdr_len = header_bytes_for(executable: executable, triage_dir: triage_dir)
+      return nil unless File.exist?(crash) && File.size(crash) > hdr_len
+
+      prof = profile || profile_for(executable: executable, triage_dir: triage_dir)
       return nil unless prof.ast_reducible?
 
       raw = File.binread(crash)
-      hdr = raw.byteslice(0, 4)
-      body = raw.byteslice(4..) || "".b
+      hdr = hdr_len > 0 ? raw.byteslice(0, hdr_len) : "".b
+      body = hdr_len > 0 ? (raw.byteslice(hdr_len..) || "".b) : raw
       return nil unless FuzzTriage::AstReducer.safe_valid_ruby?(body)
 
       orig_out, orig_crashed, = run_testcase_with_retries(executable, crash, symbolize: false, retries: retries)
@@ -213,17 +215,19 @@ module FuzzTriage
       FileUtils.rm_f(tmp_file) if tmp_file
     end
 
-    def ast_reduce_hang(crash, out_path, executable, profile: nil)
+    def ast_reduce_hang(crash, out_path, executable, profile: nil, triage_dir: TESTCASES_DIR)
       return nil unless ENV.fetch("TRIAGE_AST_REDUCE", "1") != "0"
       return nil unless defined?(FuzzTriage::AstReducer) && FuzzTriage::AstReducer.available?
-      return nil unless File.exist?(crash) && File.size(crash) > 4
 
-      prof = profile || profile_for(executable: executable)
+      hdr_len = header_bytes_for(executable: executable, triage_dir: triage_dir)
+      return nil unless File.exist?(crash) && File.size(crash) > hdr_len
+
+      prof = profile || profile_for(executable: executable, triage_dir: triage_dir)
       return nil unless prof.ast_reducible?
 
       raw = File.binread(crash)
-      hdr = raw.byteslice(0, 4)
-      body = raw.byteslice(4..) || "".b
+      hdr = hdr_len > 0 ? raw.byteslice(0, hdr_len) : "".b
+      body = hdr_len > 0 ? (raw.byteslice(hdr_len..) || "".b) : raw
       return nil unless FuzzTriage::AstReducer.safe_valid_ruby?(body)
 
       probe_sec = [Integer(ENV.fetch("AFL_TMIN_HANG_MS", "500")) / 1000.0, 0.25].max
@@ -257,8 +261,9 @@ module FuzzTriage
       FileUtils.rm_f(tmp_file) if tmp_file
     end
 
-    def minimize(crash, reason, minimized_input, executable, sig_lines, flaky: false)
+    def minimize(crash, reason, minimized_input, executable, sig_lines, flaky: false, triage_dir: TESTCASES_DIR)
       retries = flaky ? Integer(ENV.fetch("TRIAGE_FLAKY_MIN_RETRIES", "3")) : 1
+      hdr_len = header_bytes_for(executable: executable, triage_dir: triage_dir)
       puts "minimizing #{crash}#{flaky ? " (flaky, retries=#{retries})" : ''}"
       t0 = Process.clock_gettime(Process::CLOCK_MONOTONIC)
       pre_min_size = File.size(crash)
@@ -274,7 +279,7 @@ module FuzzTriage
         tmin_input = crash
         ast_cand = "#{minimized_input}.astmin"
         t_ast = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-        if ast_reduce_hang(crash, ast_cand, executable)
+        if ast_reduce_hang(crash, ast_cand, executable, triage_dir: triage_dir)
           ast_tmp = ast_cand
           tmin_input = ast_cand
           ast_bytes = File.size(ast_cand)
@@ -287,9 +292,9 @@ module FuzzTriage
 
         if ast_tmp
           tmin_ok = File.exist?(minimized_input) &&
-                    File.size(minimized_input) > 4 &&
+                    File.size(minimized_input) > hdr_len &&
                     File.size(minimized_input) <= File.size(ast_tmp)
-          if tmin_ok && File.binread(minimized_input, 4) != File.binread(ast_tmp, 4)
+          if tmin_ok && hdr_len > 0 && File.binread(minimized_input, hdr_len) != File.binread(ast_tmp, hdr_len)
             probe_sec = [Integer(ENV.fetch("AFL_TMIN_HANG_MS", "500")) / 1000.0, 0.25].max
             _, crashed, timed_out = with_testcase_timeout(probe_sec) { run_testcase(executable, minimized_input, symbolize: false) }
             tmin_ok = crashed || timed_out
@@ -301,7 +306,7 @@ module FuzzTriage
         unless COARSE_ONLY_REASONS.include?(reason.to_s)
           ast_cand = "#{minimized_input}.astmin"
           t_ast = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-          if ast_reduce_crash(crash, ast_cand, executable, sig_lines, retries: retries)
+          if ast_reduce_crash(crash, ast_cand, executable, sig_lines, retries: retries, triage_dir: triage_dir)
             ast_tmp = ast_cand
             he_input = ast_cand
             ast_bytes = File.size(ast_cand)
@@ -311,7 +316,8 @@ module FuzzTriage
 
         extra_he_env = {
           "SIGLINES" => sig_lines.to_s,
-          "HALFEMPTY_THREADS" => env_halfempty_threads.to_s
+          "HALFEMPTY_THREADS" => env_halfempty_threads.to_s,
+          "HALFEMPTY_HDR_BYTES" => hdr_len.to_s
         }
         extra_he_env["HALFEMPTY_RETRIES"] = retries.to_s if retries > 1
         if (mruby_arch = FuzzVerifyProfile.mruby_cross_arch(executable: executable))
@@ -335,11 +341,11 @@ module FuzzTriage
         end
       end
       min_invalid = !File.exist?(minimized_input) ||
-                    File.size(minimized_input) < 4 ||
-                    (File.size(minimized_input) == 4 && pre_min_size > 4)
+                    File.size(minimized_input) < hdr_len ||
+                    (File.size(minimized_input) == hdr_len && pre_min_size > hdr_len)
       FileUtils.cp(ast_tmp && File.exist?(ast_tmp) ? ast_tmp : crash, minimized_input) if min_invalid
       byte_bytes = File.size(minimized_input)
-      if reason != "hang" && !COARSE_ONLY_REASONS.include?(reason.to_s)
+      if hdr_len == 4 && reason != "hang" && !COARSE_ONLY_REASONS.include?(reason.to_s)
         hdr_before = File.size(minimized_input) >= 4 ? File.binread(minimized_input, 4) : nil
         minimize_options_header(minimized_input, executable, sig_lines, retries: retries)
         hdr_after = File.size(minimized_input) >= 4 ? File.binread(minimized_input, 4) : nil

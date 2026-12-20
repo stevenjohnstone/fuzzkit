@@ -570,6 +570,21 @@ module FuzzTriage
       !cross_oracle_kind(executable: executable, crash_output: crash_output, triage_dir: triage_dir).nil?
     end
 
+    def header_bytes_for(executable: "", fspec: nil, triage_dir: TESTCASES_DIR)
+      spec = fspec || resolve_topology_fuzzer(executable: executable, triage_dir: triage_dir)
+      if spec.is_a?(Hash) && spec.key?("header_bytes") && !spec["header_bytes"].nil?
+        return [spec["header_bytes"].to_i, 0].max
+      end
+
+      worker_env = Thread.current[:triage_worker_env]
+      if worker_env.is_a?(Hash)
+        raw_hdr = worker_env["FUZZ_HDR_BYTES"] || worker_env["PRISM_MUTATOR_HDR_BYTES"]
+        return [raw_hdr.to_i, 0].max if raw_hdr && !raw_hdr.to_s.empty?
+      end
+
+      4
+    end
+
     def build_diff_loupe_url(source)
       RubyFuzzer::LoupeUrl.diff_url(source)
     end

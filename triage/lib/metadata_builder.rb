@@ -88,9 +88,12 @@ module FuzzTriage
       raw_min = File.binread(minimized_input)
       h = decode_fuzz_header(raw_min)
       vprof = FuzzVerifyProfile.bucket_verify_profile(reason: reason, executable: executable, crash_output: crash_output)
+      hdr_len = header_bytes_for(executable: executable, fspec: fspec, triage_dir: triage_dir)
       is_cruby_exec = vprof == "cruby_exec"
       is_two_byte_data_profile = RubyFuzz::Shapes.data_profile?(vprof)
-      source_bytes, effective_hdr_hex = if is_cruby_exec || is_two_byte_data_profile
+      source_bytes, effective_hdr_hex = if hdr_len == 0
+                                          [raw_min, ""]
+                                        elsif is_cruby_exec || is_two_byte_data_profile
                                           FuzzProfiles.fetch(vprof).extract_payload_and_header(raw_min)
                                         else
                                           [h[:source], h[:header_bytes].map { |b| format("%02x", b) }.join]
@@ -109,7 +112,8 @@ module FuzzTriage
                             else
                               h[:valid_header]
                             end
-      is_diff = is_two_byte_data_profile ||
+      is_diff = hdr_len == 0 ||
+                is_two_byte_data_profile ||
                 diff_bucket?(executable: executable, crash_output: crash_output) ||
                 FuzzVerifyProfile.cruby_compile_bucket?(executable: executable, crash_output: crash_output) ||
                 FuzzVerifyProfile.cruby_pipeline_bucket?(executable: executable, crash_output: crash_output)

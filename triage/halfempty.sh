@@ -11,12 +11,14 @@ export UBSAN_OPTIONS="${UBSAN_OPTIONS:-abort_on_error=1:print_stacktrace=1}"
 : "${HALFEMPTY_FINE_MAX_BYTES:=512}"
 : "${HALFEMPTY_SKIP_FINE:=0}"
 : "${HALFEMPTY_RETRIES:=1}"
+: "${HALFEMPTY_HDR_BYTES:=4}"
 
 FUZZ_EXE=$1
 INPUT=$2
 OUTPUT=$3
 
-if [ ! -f "$INPUT" ] || [ "$(wc -c < "$INPUT")" -lt 4 ]; then
+min_input_size=$(( HALFEMPTY_HDR_BYTES > 0 ? HALFEMPTY_HDR_BYTES : 1 ))
+if [ ! -f "$INPUT" ] || [ "$(wc -c < "$INPUT")" -lt "$min_input_size" ]; then
   exit 1
 fi
 
@@ -81,8 +83,13 @@ fi
 workdir=$(mktemp -d "${TMPDIR:-/tmp}/halfempty_work.XXXXXX")
 trap 'rm -rf "$workdir"' EXIT
 
-head -c 4 "$INPUT" > "$workdir/header.bin"
-tail -c +5 "$INPUT" > "$workdir/body.bin"
+if [ "$HALFEMPTY_HDR_BYTES" -gt 0 ]; then
+  head -c "$HALFEMPTY_HDR_BYTES" "$INPUT" > "$workdir/header.bin"
+  tail -c +"$((HALFEMPTY_HDR_BYTES + 1))" "$INPUT" > "$workdir/body.bin"
+else
+  : > "$workdir/header.bin"
+  cp "$INPUT" "$workdir/body.bin"
+fi
 body_size=$(wc -c < "$workdir/body.bin" | tr -d ' ')
 
 verify_candidate_body() {

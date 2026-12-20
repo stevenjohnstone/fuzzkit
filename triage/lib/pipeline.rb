@@ -367,7 +367,7 @@ module FuzzTriage
           else
             semaphore.synchronize { active_minimizations[crash] = Process.clock_gettime(Process::CLOCK_MONOTONIC) } if active_minimizations
             begin
-              min_stats = minimize(crash_input, reason, minimized_input, executable, sig_lines, flaky: flaky)
+              min_stats = minimize(crash_input, reason, minimized_input, executable, sig_lines, flaky: flaky, triage_dir: testcases_dir)
             ensure
               semaphore.synchronize { active_minimizations.delete(crash) } if active_minimizations
             end
@@ -409,7 +409,12 @@ module FuzzTriage
             triage_dir: testcases_dir
           )
           profile_obj = FuzzProfiles.fetch(repro_profile)
-          stripped_rb, hdr_hex = profile_obj.extract_payload_and_header(raw_min_bytes)
+          hdr_len = header_bytes_for(executable: executable, triage_dir: testcases_dir)
+          stripped_rb, hdr_hex = if hdr_len == 0
+                                   [raw_min_bytes, ""]
+                                 else
+                                   profile_obj.extract_payload_and_header(raw_min_bytes)
+                                 end
           File.binwrite(File.join(staging_dir, "input.min.rb"), stripped_rb)
 
           repro_script = profile_obj.build_standalone_repro_script(
