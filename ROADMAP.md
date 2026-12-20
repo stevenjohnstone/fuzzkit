@@ -1,13 +1,13 @@
 # Roadmap
 
-This document tracks the longer-term architectural evolution of `ruby-fuzzer`.
+This document tracks the longer-term architectural evolution of `fuzzkit`.
 The guiding principle is **stability at the developer interface**: `campaigns/*.rb`, the container workflow, `FuzzKit`, and target harnesses remain unchanged, while the execution engine inside the container evolves to remove filesystem and synchronization bottlenecks.
 
 ---
 
 ## Core Initiative: Bespoke LibAFL Engine (Alongside AFL++)
 
-Today, `ruby-fuzzer` orchestrates multi-worker AFL++ fleets inside hermetic containers. That architecture has already produced 240+ public bugs across CRuby, Prism, mruby, and Ruby gems, and it maps cleanly onto OSS-Fuzz.
+Today, `fuzzkit` orchestrates multi-worker AFL++ fleets inside hermetic containers. That architecture has already produced 250+ public bugs across CRuby, Prism, mruby, ZRuby, and Ruby gems, and it maps cleanly onto OSS-Fuzz.
 
 However, long multi-core runs (18+ workers over 24h+) expose structural limits of AFL++'s file-per-testcase design:
 - **Inode & storage amplification**: 18 workers × 50k–100k tiny (~200-byte) inputs creates 1M–2M files on ext4 (~4 KiB block + 1 inode per file), hitting ext4 inode ceilings (~1.3M inodes on a 20 GiB volume in ~5 hours on `cruby`) while disk capacity is still half empty.
@@ -65,3 +65,4 @@ Build a bespoke Rust fuzzing engine on top of **LibAFL** inside the container, s
 - **Declarative `builder` / `shape :custom` in the Campaign DSL**: allow campaigns to specify a build command template + dependency list for any toolchain (`zig build` for [`tenderlove/zruby`](https://github.com/tenderlove/zruby), `cargo` for Rust runtimes, `gradle`/Jazzer for JRuby/TruffleRuby, `cmake` for Natalie) while inheriting `.stamps` caching, hermetic volumes, fleet scheduling, and triage automatically.
 - **Cross-runtime corpus pollination**: place heterogeneous Ruby runtimes (`cruby`, `mruby`, `zruby`, `prism`, JRuby) in the same `sync_group` / LibAFL LLMP fleet so novel inputs discovered by one runtime's coverage map cross-feed all others and double as multi-runtime differential oracles.
 - **CRuby-native VM/GC/slab sanitizer expansion**: build on `RUBY_FUZZ_SLAB_SAN` (`harnesses/cruby/patch_slab_san.rb` — VWA intra-slab redzones + `xmalloc` head/tail canaries) with `RVALUE` slot quarantine, Ractor ownership checks, and strict `RSTRING`/`RARRAY`/`TypedData` macro type assertions for `arm64`/Ractor coverage where ASan's FakeStack and coroutine tracking cannot run.
+- **Zig coverage reporting for `zruby`**: add DWARF-based coverage (`kcov`, or LLVM source-based `profraw`/`llvm-cov` once Zig exposes `-fprofile-instr-generate` / `-fcoverage-mapping`) to `report/coverage.rb` so `zruby` campaigns get per-file line coverage and progressive coverage curves alongside C/Ruby targets.
