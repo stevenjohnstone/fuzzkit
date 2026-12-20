@@ -6,9 +6,9 @@ Coverage-guided, structure-aware, and differential fuzzing for **Ruby gems, C ex
 
 ### Track Record
 
-Tested against Ruby's core toolchain and widely deployed gems—during development it uncovered **258 publicly filed bugs (200 fixed)** across 13 projects, including memory-safety advisories, parser differentials, and UBSan findings. See the full list in **[`bugs/INDEX.md`](bugs/INDEX.md)**.
+Tested against Ruby's core toolchain and widely deployed gems—during development it uncovered **258 distinct publicly reported bugs (200 fixed)** across 13 projects (often batched into grouped upstream issues to avoid tracker spam), including memory-safety advisories, parser differentials, and UBSan findings. See the full list in **[`bugs/INDEX.md`](bugs/INDEX.md)**.
 
-| Target | Bugs Filed | Fixed / Closed |
+| Target | Distinct Bugs | Fixed / Closed |
 | :--- | ---: | ---: |
 | `ruby/prism` | 141 | 141 |
 | CRuby (`parse.y`, compiler, runtime/JIT) | 35 | 27 |
