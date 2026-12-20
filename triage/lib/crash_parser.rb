@@ -174,9 +174,8 @@ module FuzzTriage
           col_no = Regexp.last_match(3).to_i
           func = Regexp.last_match(4).sub(/__func_\d+\z/, "")
           mod = Regexp.last_match(5)
-          norm_file = raw_file.sub(%r{\A.*/\.zruby-work-[^/]+/}, "")
-          norm_file = normalize_repo_path(norm_file)
-          scope = if raw_file.include?("/lib/std/") || norm_file.include?("zruby_afl_shim") || norm_file.include?("zruby_fuzz.zig")
+          norm_file = normalize_repo_path(raw_file)
+          scope = if norm_file.start_with?("zig/std/") || File.basename(norm_file).match?(/\A(?:fuzz_|.+_fuzz\.)/)
                     "external"
                   else
                     frame_scope(norm_file)
@@ -223,6 +222,12 @@ module FuzzTriage
             line.include?("Assertion failed") ||
             line.include?("Assertion Failed:"))
           priority_headline = line.sub(/\Athread \d+ panic: /, "panic: ")
+          if priority_headline.start_with?("panic: ")
+            priority_headline = priority_headline
+                                .gsub(/0x[0-9a-fA-F]+/, "0xADDR")
+                                .gsub(/\bindex \d+, len \d+\b/, "index N, len N")
+                                .gsub(/\bstart \d+, end \d+\b/, "start N, end N")
+          end
         end
 
         if ubsan.nil? && line =~ /\A(.+?):(\d+):(\d+): runtime error: (.+?)\z/
@@ -534,8 +539,10 @@ module FuzzTriage
       return "" if frame_lines.empty?
 
       frame_lines = frame_lines.map { |l| l.sub(/\A(#\d+\s+[^()]*?)\s*\(.*\)\s+(at|from)\s+/, '\1 () \2 ') }
-      top_fn = frame_lines.first[/\A#0\s+(?:0x[0-9a-fA-F]+\s+in\s+)?([A-Za-z_~][A-Za-z0-9_:<>*&~]*)/, 1] || "unknown"
-      top_loc = frame_lines.first[/\s(?:at|from)\s+(\S+)\s*\z/, 1]
+      top_fn = frame_lines.first[/\A#0\s+(?:0x[0-9a-fA-F]+\s+in\s+)?([A-Za-z_~][A-Za-z0-9_.:<>*&~]*)/, 1] || "unknown"
+      top_fn = top_fn.sub(/__func_\d+\z/, "")
+      raw_loc = frame_lines.first[/\s(?:at|from)\s+(\S+)\s*\z/, 1]
+      top_loc = raw_loc ? normalize_repo_path(raw_loc) : nil
       sig_label = sig_name && !sig_name.empty? ? "SIG#{sig_name}" : "SIGSEGV"
       hdr = top_loc ? "CRASH[#{tag}]: signal=#{sig_label} in #{top_fn} (#{top_loc})" : "CRASH[#{tag}]: signal=#{sig_label} in #{top_fn}"
       "\n#{hdr}\n#{frame_lines.join("\n")}\n"
@@ -630,7 +637,8 @@ module FuzzTriage
           o << bt.b unless bt.empty?
         elsif !FuzzVerifyProfile.mruby_cross_arch(executable: executable) &&
               NATIVE_GDB_SIGNALS.include?(sig_name) &&
-              !o.include?("ERROR: ".b) && !o.include?(": runtime error: ".b) && !o.include?("INVARIANT[".b)
+              !o.include?("ERROR: ".b) && !o.include?(": runtime error: ".b) && !o.include?("INVARIANT[".b) &&
+              !o.match?(/^thread [0-9]+ panic: /n)
           bt = capture_native_crash_backtrace(env, executable, input_file, sig_name)
           o << bt.b unless bt.empty?
         end

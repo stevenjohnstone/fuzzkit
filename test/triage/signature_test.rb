@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require_relative "../lib/autorun"
+require_relative "../../triage/triage"
 require_relative "../../triage/lib/signature"
 
 require "open3"
@@ -633,6 +634,53 @@ class TriageSignatureTest < Minitest::Test
     TXT
 
     assert_equal run_signature(out_a), run_signature(out_b)
+  end
+
+  def test_zruby_zig_panic_and_gdb_deduplicate
+    panic_a = <<~TXT
+      HIR verify: <main>: block11 v160 reads env slot 2 (%ff2), which is not stored on every path to it
+      thread 1019 panic: index out of bounds: index 42, len 10 at 0xaaaaab316183
+      /ruby-fuzzer/tmp/fuzz-zruby/build/.zruby-work-fuzz.zruby.safe/src/frontend/scope.zig:299:30: 0xaaaaab3c9a73 in readVariableRecursive__func_101 (zruby_fuzz)
+                  if (!block.dead) unreachable;
+                                   ^
+      /tmp/zig/lib/std/debug.zig:608:20: 0xaaaaab000011 in defaultPanic (zruby_fuzz)
+    TXT
+    panic_b = <<~TXT
+      -e:1: warning: bad RBS annotation
+      thread 99812 panic: index out of bounds: index 7, len 3 at 0xbbbbcd987654
+      /ruby-fuzzer/tmp/fuzz-zruby/build/.zruby-work-fuzz.zruby.mmtk/src/frontend/scope.zig:299:30: 0xbbbbcd112233 in readVariableRecursive__func_404 (zruby_fuzz)
+                  if (!block.dead) unreachable;
+                                   ^
+      /home/ubuntu/.cache/zig/zig-aarch64-linux-0.18.0-dev.1813+f034c7617/lib/std/debug.zig:608:20: 0xbbbbcd000022 in defaultPanic (zruby_fuzz)
+    TXT
+    panic_other = panic_a.sub("scope.zig:299:30", "scope.zig:318:46")
+
+    assert_equal run_signature(panic_a), run_signature(panic_b),
+                 "Zig panics differing only in thread id, addresses, bounds, worktree, __func_N, or zig stdlib path must deduplicate"
+    refute_equal run_signature(panic_a), run_signature(panic_other),
+                 "Zig panics at distinct source lines must remain distinct"
+
+    parsed_a = FuzzTriage::CrashParser.parse_crash_output(panic_a)
+    parsed_b = FuzzTriage::CrashParser.parse_crash_output(panic_b)
+    assert_equal "panic: index out of bounds: index N, len N at 0xADDR", parsed_a.dig("symptom", "headline")
+    assert_equal parsed_a.dig("symptom", "headline"), parsed_b.dig("symptom", "headline")
+    assert_equal "src/frontend/scope.zig", parsed_a["frames"].first["file"]
+    assert_equal "prism", parsed_a["frames"].first["scope"]
+    assert_equal "zig/std/debug.zig", parsed_b["frames"][1]["file"]
+    assert_equal "external", parsed_b["frames"][1]["scope"]
+
+    gdb_a = <<~TRACE
+      #0  0x0000aaaa11112222 in frontend.scope.Scope.readVariable__func_12 () at /ruby-fuzzer/tmp/fuzz-zruby/build/.zruby-work-fuzz.zruby.compile/src/frontend/scope.zig:314
+      #1  0x0000aaaa11113333 in hash.wyhash.Wyhash.smallKey () at /home/ubuntu/.cache/zig/zig-aarch64-linux-0.18.0-dev.1813+f034c7617/lib/std/hash/wyhash.zig:107
+    TRACE
+    gdb_b = <<~TRACE
+      #0  0x0000bbbb99998888 in frontend.scope.Scope.readVariable__func_99 () at /ruby-fuzzer/tmp/fuzz-zruby/build/.zruby-work-fuzz.zruby.safe/src/frontend/scope.zig:314
+      #1  0x0000bbbb99997777 in hash.wyhash.Wyhash.smallKey () at /tmp/zig/lib/std/hash/wyhash.zig:107
+    TRACE
+    fmt_a = FuzzTriage::CrashParser.format_gdb_crash_backtrace("gdb", gdb_a, "SEGV")
+    fmt_b = FuzzTriage::CrashParser.format_gdb_crash_backtrace("gdb", gdb_b, "SEGV")
+    assert_includes fmt_a, "CRASH[gdb]: signal=SIGSEGV in frontend.scope.Scope.readVariable (src/frontend/scope.zig:314)"
+    assert_equal run_signature(fmt_a), run_signature(fmt_b)
   end
 
   private

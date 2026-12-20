@@ -122,6 +122,13 @@ module FuzzTriage
       if line.include?(":in ".b) && line.match?(/\A(?:-e|<compiled>|fuzz\.rb|<internal:[^>]+>):[0-9]+:in /n)
         return nil
       end
+      if line.include?(": warning: ".b) && line.match?(/\A(?:-e|<compiled>|fuzz\.rb|[^:]+:[0-9]+): warning: /n)
+        return nil
+      end
+      if line.include?("WARNING:".b) &&
+         line.match?(/\A==[0-9]+==WARNING: (?:failed to fork|Failed to use and restart external symbolizer)/n)
+        return nil
+      end
       if (line.start_with?("Total ractor count: ".b) || line.start_with?("Ruby thread count for this ractor: ".b)) &&
          line.match?(/\A(?:Total ractor count|Ruby thread count for this ractor): [0-9]+\z/n)
         return nil
@@ -133,11 +140,19 @@ module FuzzTriage
 
       line.sub!(/\A(?:[^ :]+\/)?fuzz(?:\.[A-Za-z0-9_.-]+)*:/n, "fuzz_bin:")
       line.gsub!(/(?:\/?[^ ("']+\/)?(?:build|bin)\/fuzz(?:\.[A-Za-z0-9_.-]+)*/n, "fuzz_bin")
-      line.gsub!(/\.zruby-work-fuzz\.zruby\.[A-Za-z0-9_.-]+/n, ".zruby-work")
+      line.gsub!(/\.[A-Za-z0-9_]+-work-[A-Za-z0-9_.-]+/n, ".work")
+      line.gsub!(/(?:\/[^ ("']+)?\/lib\/std\//n, "zig/std/")
       line.gsub!(/(?:\/?[^ ("']+\/)?build\/[A-Za-z0-9_.-]+/n, "fuzz_bin")
       line.gsub!(/__func_[0-9]+/n, "__func_N")
+      line.gsub!(/\bindex [0-9]+, len [0-9]+\b/n, "index N, len N")
+      line.gsub!(/\bstart [0-9]+, end [0-9]+\b/n, "start N, end N")
+      line.gsub!(/(?:fuzz_bin\/\.\.\/(?:cruby|mruby)-src\/|\.\.\/(?:cruby|mruby)-src\/|\/opt\/ruby\/)/n, "src/")
       line.sub!(/ \[detail: .*\]\z/n, "")
+      if line.match?(/\A[ \t]*#[0-9]+[ \t]+0x[0-9a-fA-F]+[ \t]+\(/n)
+        line.sub!(/\+0x([0-9a-fA-F]+)\)/n, '+OFF_\1)')
+      end
       line.gsub!(/0x[0-9a-fA-F]+/n, "")
+      line.gsub!(/\+OFF_/n, "+0x")
 
       if line.include?(RT_ERR_MARKER)
         nil while line.sub!(/(: runtime error: .*[^A-Za-z0-9_])-?[0-9]+/n, '\1')

@@ -522,6 +522,8 @@ module FuzzTriage
                 clean
               end
       clean = clean.sub(%r{\A(?:\./)?(?:.*/)?build/targets/[^/]+/}, "")
+      clean = clean.sub(%r{\A.*/\.[A-Za-z0-9_]+-work-[^/]+/}, "")
+      clean = clean.sub(%r{\A.*/lib/std/}, "zig/std/")
       clean.start_with?("prism/src/", "prism/include/", "prism/templates/") ? clean.delete_prefix("prism/") : clean
     end
 

@@ -20,10 +20,16 @@ sed -E \
   -e '/__kernel_rt_sigreturn/d' \
   -e '/__restore_rt/d' \
   -e 's/^[^:]+(:[0-9]+)?: \[BUG\] /[BUG] /' \
+  -e 's/^thread [0-9]+ panic: /panic: /' \
   -e 's/^([[:space:]]*#[0-9]+[[:space:]][^()]*) \(.*\) (at|from) /\1 () \2 /' \
   -e 's#^([^ :]+/)?fuzz(\.[A-Za-z0-9_.-]+)*:#fuzz_bin:#g' \
   -e 's#(/?[^ ("'\'']+/)?(build|bin)/fuzz(\.[A-Za-z0-9_.-]+)*#fuzz_bin#g' \
+  -e 's#\.[A-Za-z0-9_]+-work-[A-Za-z0-9_.-]+#.work#g' \
+  -e 's#(/[^ ("'\'']+)?/lib/std/#zig/std/#g' \
   -e 's#(/?[^ ("'\'']+/)?build/[A-Za-z0-9_.-]+#fuzz_bin#g' \
+  -e 's/__func_[0-9]+/__func_N/g' \
+  -e 's/index [0-9]+, len [0-9]+/index N, len N/g' \
+  -e 's/start [0-9]+, end [0-9]+/start N, end N/g' \
   -e 's#(fuzz_bin/\.\./(cruby|mruby)-src/|\.\./(cruby|mruby)-src/|/opt/ruby/)#src/#g' \
   -e 's/ \[detail: .*\]$//' \
   -e '/^[[:space:]]*#[0-9]+[[:space:]]+0x[0-9a-fA-F]+[[:space:]]+\(/s/\+0x([0-9a-fA-F]+)\)/+OFF_\1)/' \
@@ -41,7 +47,8 @@ sed -E \
   -e 's/[0-9]+-byte//g' \
   | awk -v n="$SIGLINES" '
       /^INVARIANT\[|^HANG\[stack\]: / && !inv { inv = $0 }
-      !inv && NR <= n { lines[++c] = $0 }
+      /^panic: / && !inv && !seen_panic { seen_panic = 1; c = 0; delete lines }
+      !inv && c < n { lines[++c] = $0 }
       END {
         if (inv) {
           print inv
