@@ -3,7 +3,7 @@
  *
  * Boots ZRuby once before __AFL_INIT() (deferred forkserver), installs
  * seccomp-bpf sandboxing if available, and runs zruby_fuzz_one() inside
- * __AFL_LOOP(1000).
+ * __AFL_LOOP(1) (fresh CoW child per input for 100% VM/GC edge stability).
  *
  * Environment variables:
  *   FUZZ_ZRUBY_COMPILE_ONLY=1   Only run compileMainString (Prism->HIR->LIR->lifter)
@@ -25,6 +25,28 @@ extern int zruby_fuzz_init(void);
 extern void zruby_fuzz_before_fork(void) __attribute__((weak));
 extern void zruby_fuzz_after_fork(void) __attribute__((weak));
 extern void zruby_fuzz_one(const uint8_t *ptr, size_t len, int compile_only);
+
+/* Override glibc getrandom() with a deterministic SplitMix64 stream so ZRuby's
+ * SipHash13 hash_salt (src/object.zig:seedHashSalt) and Random seeds are
+ * identical across runs instead of randomizing hash-table probe paths. */
+static uint64_t g_det_rng_state = UINT64_C(0x9e3779b97f4a7c15);
+
+ssize_t getrandom(void *buf, size_t buflen, unsigned int flags) {
+  (void)flags;
+  uint8_t *out = (uint8_t *)buf;
+  size_t i = 0;
+  while (i < buflen) {
+    g_det_rng_state += UINT64_C(0x9e3779b97f4a7c15);
+    uint64_t z = g_det_rng_state;
+    z = (z ^ (z >> 30)) * UINT64_C(0xbf58476d1ce4e5b9);
+    z = (z ^ (z >> 27)) * UINT64_C(0x94d049bb133111eb);
+    z ^= (z >> 31);
+    for (int b = 0; b < 8 && i < buflen; b++, i++) {
+      out[i] = (uint8_t)(z >> (b * 8));
+    }
+  }
+  return (ssize_t)buflen;
+}
 
 /* Zig's `.fuzz = true` emits LLVM SanitizerCoverage inline-8bit-counters,
  * stack-depth, and indirect-call hooks. We bridge the 8-bit counters directly
@@ -318,7 +340,7 @@ int main(int argc, char **argv) {
 #ifdef __AFL_FUZZ_TESTCASE_LEN
   unsigned char *buf = __AFL_FUZZ_TESTCASE_BUF;
   sancov_reset_counters();
-  while (__AFL_LOOP(200)) {
+  while (__AFL_LOOP(1)) {
     int len = __AFL_FUZZ_TESTCASE_LEN;
     if (len > 0) {
       ring_record(buf, (size_t)len);
