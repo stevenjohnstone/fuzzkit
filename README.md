@@ -6,7 +6,7 @@ Coverage-guided, structure-aware, and differential fuzzing for **Ruby gems, C ex
 
 ### Track Record
 
-Tested against Ruby's core toolchain and widely deployed gems—during development it uncovered **240 publicly filed bugs (200 fixed)** across 12 projects, including memory-safety advisories, parser differentials, and UBSan findings. See the full list in **[`bugs/INDEX.md`](bugs/INDEX.md)**.
+Tested against Ruby's core toolchain and widely deployed gems—during development it uncovered **258 publicly filed bugs (200 fixed)** across 13 projects, including memory-safety advisories, parser differentials, and UBSan findings. See the full list in **[`bugs/INDEX.md`](bugs/INDEX.md)**.
 
 | Target | Bugs Filed | Fixed / Closed |
 | :--- | ---: | ---: |
@@ -14,8 +14,9 @@ Tested against Ruby's core toolchain and widely deployed gems—during developme
 | CRuby (`parse.y`, compiler, runtime/JIT) | 35 | 27 |
 | `mruby/mruby` | 26 | 26 |
 | `ruby/psych` | 20 | 2 |
+| `tenderlove/zruby` | 18 | 0 |
 | `rubyzip/rubyzip`, `nokogiri`, `uri`, `json`, `rack`, `ox` | 18 | 4 |
-| **Total Public** | **240** | **200** |
+| **Total Public** | **258** | **200** |
 
 ![Live hermetic ruby-fuzzer run on Apple container: runs, stats, and 16-worker AFL++ tmux dashboard](docs/demo.gif)
 
@@ -162,7 +163,7 @@ Harnesses, seed corpora, and Prism-extracted dictionaries developed locally can 
 | **Prism vs. `parse.y` Diffing** | [`docs/differential_fuzzing.md`](docs/differential_fuzzing.md) | Parser differential subtleties, `ISeq#disasm` & ZJIT HIR equivalence, `bin/paren.rb`, and `known_issues.yml`. |
 | **Prism AST Mutator** | [`libprismmutator/README.md`](libprismmutator/README.md) | Building and using `libprismmutator.so` standalone with AFL++ (raw Ruby and 4-byte header modes). |
 | **OSS-Fuzz Onboarding** | [`docs/oss_fuzz.md`](docs/oss_fuzz.md) · [`oss-fuzz/templates/ruby_gem/`](oss-fuzz/templates/ruby_gem/) | 3-stage graduation path from local harness & corpus to `google/oss-fuzz`, plus reusable gem template. |
-| **Public Bug Index & Runs** | [`bugs/INDEX.md`](bugs/INDEX.md) · [`bugs/RUNS.md`](bugs/RUNS.md) | All 240 publicly disclosed findings and logged campaign runs. |
+| **Public Bug Index & Runs** | [`bugs/INDEX.md`](bugs/INDEX.md) · [`bugs/RUNS.md`](bugs/RUNS.md) | All 258 publicly disclosed findings and logged campaign runs. |
 
 ---
 

@@ -123,26 +123,27 @@ footer {
     <section id="s01">
       <h2><span class="rule">---[</span> 0x01 - Motivation &amp; Public Findings Ledger <span class="rule">]---</span></h2>
       <p>Unit tests only check inputs anticipated ahead of time; guided fuzzing explores millions of inputs per minute, steering itself toward untested code paths and edge cases automatically. Beneath Ruby&#39;s syntax sits a lot of C and Rust: hand-written parsers, bytecode compilers, garbage collectors, regex engines, and native extensions for XML, YAML, JSON, HTTP, and ZIP. A single unchecked corner case in any of those layers can mean a crash, a hang, or two parsers quietly disagreeing on the same payload.</p>
-      <p><code>ruby-fuzzer</code> pairs <strong><a href="https://aflplus.plus/">AFL++</a></strong> (<a href="https://www.usenix.org/conference/woot20/presentation/fioraldi">Fioraldi et al., WOOT 2020</a>) with <strong><a href="https://github.com/ruby/prism">Prism</a></strong> and <strong>differential oracles</strong> to exercise Ruby gems, C extensions, and the Ruby language toolchain. During development it turned up <strong>240 publicly filed bugs (200 fixed)</strong> across 12 projects:</p>
+      <p><code>fuzzkit</code> pairs <strong><a href="https://aflplus.plus/">AFL++</a></strong> (<a href="https://www.usenix.org/conference/woot20/presentation/fioraldi">Fioraldi et al., WOOT 2020</a>) with <strong><a href="https://github.com/ruby/prism">Prism</a></strong> and <strong>differential oracles</strong> to exercise Ruby gems, C extensions, and the Ruby language toolchain. During development it turned up <strong>258 publicly filed bugs (200 fixed)</strong> across 13 projects:</p>
 <pre class="ledger"><span class="m">TARGET                                       FILED   FIXED   RESOLUTION</span>
 <span class="m">----------------------------------------------------------------------------</span>
 ruby/prism         <span class="m">(default Ruby parser)</span>       141     141   <span class="g">[##########]</span> 100%
 CRuby              <span class="m">(parse.y, compiler, VM)</span>      35      27   <span class="g">[########<span class="m">..</span>]</span>  77%
 mruby/mruby        <span class="m">(embedded Ruby VM)</span>           26      26   <span class="g">[##########]</span> 100%
 ruby/psych         <span class="m">(YAML parser/emitter)</span>        20       2   <span class="a">[#<span class="m">.........</span>]</span>  10%
+tenderlove/zruby   <span class="m">(Zig Ruby 4.1 VM)</span>            18       0   <span class="a">[<span class="m">..........</span>]</span>   0%
 ecosystem gems     (rubyzip, nokogiri, uri,     18       4   <span class="a">[##<span class="m">........</span>]</span>  22%
                     json, rack, ox)
 <span class="m">----------------------------------------------------------------------------</span>
-<span class="a">TOTAL PUBLIC</span>                                   <span class="a">240</span>     <span class="g">200</span>   <span class="g">[########<span class="m">..</span>]</span>  83%</pre>
+<span class="a">TOTAL PUBLIC</span>                                   <span class="a">258</span>     <span class="g">200</span>   <span class="g">[########<span class="m">..</span>]</span>  78%</pre>
 <pre class="ledger"><span class="m">BUG CLASS                                                    COUNT   SHARE</span>
 <span class="m">----------------------------------------------------------------------------</span>
-Parser, compiler &amp; serialization differentials                 121    50%
-Memory safety <span class="m">(UAF, OOB, double-free, SIGSEGV, type conf.)</span>      43    18%
-Assertions, aborts &amp; unhandled exceptions                       43    18%
-Undefined behavior &amp; integer overflow <span class="m">(UBSan)</span>                   20     8%
+Parser, compiler &amp; serialization differentials                 121    47%
+Assertions, aborts &amp; unhandled exceptions                       55    21%
+Memory safety <span class="m">(UAF, OOB, double-free, SIGSEGV, type conf.)</span>      47    18%
+Undefined behavior &amp; integer overflow <span class="m">(UBSan / Zig traps)</span>       22     9%
 Denial of service <span class="m">(infinite loops, hangs, O(2^n)</span> blowup)        13     5%
 <span class="m">----------------------------------------------------------------------------</span>
-<span class="a">TOTAL PUBLIC</span> (includes 6 published security advisories)        240   100%</pre>
+<span class="a">TOTAL PUBLIC</span> (includes 6 published security advisories)        258   100%</pre>
       <p>Full public list: <a href="https://github.com/stevenjohnstone/fuzzkit/blob/main/bugs/INDEX.md">bugs/INDEX.md</a>.</p>
       <p>Ruby has historically had very little tooling here. A quick look at <a href="https://github.com/google/oss-fuzz">Google&#39;s OSS-Fuzz</a> shows the gap clearly:</p>
 <pre class="diagram">OSS-FUZZ PROJECT   WHAT IT ACTUALLY FUZZES                              RUBY VM?

@@ -1,6 +1,6 @@
 # Public Fuzzing Finds (`bugs/INDEX.md`)
 
-Index of publicly disclosed bugs found by fuzzing `ruby/prism`, CRuby (`parse.y`, `compile.c`, runtime/JIT), `mruby`, `ruby/psych`, and core/ecosystem Ruby gems (`uri`, `json`, `nokogiri`, `rubyzip`, `rack`, `ox`).
+Index of publicly disclosed bugs found by fuzzing `ruby/prism`, CRuby (`parse.y`, `compile.c`, runtime/JIT), `mruby`, `tenderlove/zruby`, `ruby/psych`, and core/ecosystem Ruby gems (`uri`, `json`, `nokogiri`, `rubyzip`, `rack`, `ox`).
 
 ## Summary
 
@@ -18,7 +18,8 @@ Index of publicly disclosed bugs found by fuzzing `ruby/prism`, CRuby (`parse.y`
 | **rubyzip/rubyzip** | **8** | 0 | 8 | [rubyzip/rubyzip](https://github.com/rubyzip/rubyzip/issues?q=is%3Aissue+author%3Astevenjohnstone) |
 | **rack/rack** | **1** | 0 | 1 | [rack/rack](https://github.com/rack/rack/issues?q=is%3Aissue+author%3Astevenjohnstone) |
 | **ohler55/ox** | **1** | 1 | 0 | [ohler55/ox](https://github.com/ohler55/ox/issues?q=is%3Aissue+author%3Astevenjohnstone) |
-| **Total Public** | **240** | **200** | **40** | |
+| **tenderlove/zruby** | **18** | 0 | 18 | [tenderlove/zruby](https://github.com/tenderlove/zruby/issues?q=is%3Aissue+author%3Astevenjohnstone) |
+| **Total Public** | **258** | **200** | **58** | |
 
 > Note: excludes `ruby/prism` [#3730](https://github.com/ruby/prism/issues/3730) (*Fuzzer is broken*, build/tooling issue rather than a parser bug).
 
@@ -381,4 +382,15 @@ Reported privately to `security@ruby-lang.org` on `2026-12-13` and opened as pub
 | Issue | Date | State | Title |
 | --- | --- | --- | --- |
 | [#566](https://github.com/ohler55/ox/issues/566) | 2026-12-18 | `CLOSED` | Processing instruction parser skips `'?>'` inside quotes (`mode: :generic`, `:hash`, and `Ox.sax_parse`; diverges from XML 1.0 §2.6 and `libxml2`/`libexpat`/`REXML`) |
+
+## 11. `tenderlove/zruby` (18)
+
+| Issue | Date | State | Count | Title |
+| --- | --- | --- | ---: | --- |
+| [#284](https://github.com/tenderlove/zruby/issues/284) | 2026-12-20 | `OPEN` | 1 | `Value.isBoolean()` uses `\|\|` instead of `or` (`src/value.zig:238`) |
+| [#285](https://github.com/tenderlove/zruby/issues/285) | 2026-12-20 | `OPEN` | 2 | GC panics: moving-GC stale-pointer assert on `%I[#{?\u3042}]` (`interpreter.zig:4691`) & write-barrier bypass on `Array#sort` + `GC.start` (`gc/dummy.zig:698`) |
+| [#286](https://github.com/tenderlove/zruby/issues/286) | 2026-12-20 | `OPEN` | 3 | Stdlib safety panics: `JSON.generate` heap OOB read / `Utf8ExpectedContinuation` on truncated UTF-8 (`json.zig:306,349`) & `Zlib::Deflate.deflate` Bignum/Fixnum level overflow (`zlib.zig:477,498`) |
+| [#287](https://github.com/tenderlove/zruby/issues/287) | 2026-12-20 | `OPEN` | 6 | Frontend compiler/SSA/verifier panics (`basic_block.zig:240` `while false do redo end`, `scope.zig:299`, `basic_block.zig:364`, `compiler.zig:1503`, `verify.zig:176-179` cyclic-phi `SIGSEGV`, `scope.zig:1264` `SafetyLock`) |
+| [#288](https://github.com/tenderlove/zruby/issues/288) | 2026-12-20 | `OPEN` | 3 | `classOf` `unreachable` panics on `binding` + `eval` (`runtime.zig:1033`), `Ractor.make_shareable` (`value.zig:322`), and `refine` + `.dup` (`runtime.zig:1030`) |
+| [#289](https://github.com/tenderlove/zruby/issues/289) | 2026-12-20 | `OPEN` | 3 | VM runtime panics: `pushHandle` overflow (`interpreter.zig:243`), `expandSplat` integer overflow (`handle.zig:107`), and `Ractor.new` + `return` (`value.zig:86`) |
 
