@@ -129,7 +129,7 @@ class TriageAstReducerTest < Minitest::Test
 
         def run_testcase(_exe, path, symbolize: false) # rubocop:disable Lint/UnusedMethodArgument
           data = File.binread(path)
-          if data.include?("redo")
+          if data.include?("while") && data.include?("redo")
             ["thread 1 panic: successors() on empty block\n", true, false]
           else
             ["", false, false]
