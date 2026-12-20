@@ -62,13 +62,17 @@ jobs:
           IMAGE_LC="${IMAGE,,}"
           SHORT_SHA="${SHA::12}"
           SRC_REF="${IMAGE_LC}:sha-${SHORT_SHA}"
-          docker buildx imagetools inspect "${SRC_REF}" >/dev/null || {
-            echo "Error: ${SRC_REF} not found in GHCR. Wait for container.yml to finish for this commit before tagging ${TAG}." >&2
-            exit 1
-          }
-          docker buildx imagetools create \
-            -t "${IMAGE_LC}:${TAG}" \
-            "${SRC_REF}"
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && docker buildx imagetools inspect "${IMAGE_LC}:${TAG}" >/dev/null 2>&1; then
+            echo "Manual dispatch: ${IMAGE_LC}:${TAG} already exists in GHCR; reusing existing manifest."
+          else
+            docker buildx imagetools inspect "${SRC_REF}" >/dev/null || {
+              echo "Error: ${SRC_REF} not found in GHCR. Wait for container.yml to finish for this commit before tagging ${TAG}." >&2
+              exit 1
+            }
+            docker buildx imagetools create \
+              -t "${IMAGE_LC}:${TAG}" \
+              "${SRC_REF}"
+          fi
           DIGEST="$(docker buildx imagetools inspect "${IMAGE_LC}:${TAG}" --format '{{json .Manifest.Digest}}' | tr -d '"')"
           cosign sign --yes "${IMAGE_LC}@${DIGEST}"
           echo "image=${IMAGE_LC}" >> "$GITHUB_OUTPUT"
@@ -139,8 +143,11 @@ jobs:
         with:
           ruby-version: "3.3"
 
-      - name: Publish to RubyGems via OIDC
-        uses: rubygems/release-gem@2654a0fe0dc39725c07fe84d7fe863a084f2424e # v1.5.0
-        with:
-          working-directory: gems/fuzzkit
-          setup-trusted-publisher: true
+      - name: Configure RubyGems Trusted Publishing credentials
+        uses: rubygems/configure-rubygems-credentials@c6ca7f4bac0e29c9bde8eeae0a0a986b27efa05f # v2.2.0
+
+      - name: Build and push fuzzkit gem
+        working-directory: gems/fuzzkit
+        run: |
+          gem build fuzzkit.gemspec
+          gem push fuzzkit-*.gem
