@@ -59,7 +59,7 @@ For the full walkthrough—including **real before/after Prism AST instrumentati
 
 ## Quick Start
 
-**Requirements:** **Ruby 3.3+** and a container runtime — on Apple Silicon, just [**Apple `container`**](https://github.com/apple/container) or **Docker** (on Linux, **Docker** or **Podman**). Everything else (AFL++ v5.03c, LLVM 20, QEMU `arm32`/`ppc`, prebuilt CRuby `nosan`/`ubsan`/`asan`, `halfempty`, `tmux`, and the campaign runtime) ships inside `ghcr.io/stevenjohnstone/fuzzkit:v0.1.0`.
+**Requirements:** **Ruby 3.3+** and a container runtime — on Apple Silicon, just [**Apple `container`**](https://github.com/apple/container) or **Docker** (on Linux, **Docker** or **Podman**). Everything else (AFL++ v5.03c, LLVM 20, prebuilt Ruby `nosan`/`asan`, `halfempty`, `tmux`, and the campaign runtime) ships inside `ghcr.io/stevenjohnstone/fuzzkit` (and CRuby/VM campaigns layer `container/Containerfile.cruby` automatically).
 
 ### Fuzz Your Own Project with `fuzzkit`
 
@@ -164,6 +164,14 @@ Harnesses, seed corpora, and Prism-extracted dictionaries developed locally can 
 | **Prism AST Mutator** | [`libprismmutator/README.md`](libprismmutator/README.md) | Building and using `libprismmutator.so` standalone with AFL++ (raw Ruby and 4-byte header modes). |
 | **OSS-Fuzz Onboarding** | [`docs/oss_fuzz.md`](docs/oss_fuzz.md) · [`oss-fuzz/templates/ruby_gem/`](oss-fuzz/templates/ruby_gem/) | 3-stage graduation path from local harness & corpus to `google/oss-fuzz`, plus reusable gem template. |
 | **Public Bug Index & Runs** | [`bugs/INDEX.md`](bugs/INDEX.md) · [`bugs/RUNS.md`](bugs/RUNS.md) | All 258 publicly disclosed findings and logged campaign runs. |
+
+---
+
+## Upstream Finding & Omnibus Reporting Workflow
+
+When fuzzing uncovers multiple non-security bugs in an upstream project, we track each finding individually in this repository's issue tracker (using the [`Upstream Fuzzing Finding`](.github/ISSUE_TEMPLATE/finding.yml) template and `finding` + `target:*` + `upstream:*` labels) so every crash has a uniform permalink with its minimal reproducer, affected commit/version, and backtrace.
+
+We then open a single grouped **omnibus issue** in the upstream project with a concise summary table linking back to the individual `fuzzkit` finding issues—keeping upstream trackers clean while letting maintainers triage or fix items at their own pace. *(Potential security or embargoed bugs are never filed publicly here and follow coordinated disclosure per [`SECURITY.md`](SECURITY.md).)*
 
 ---
 

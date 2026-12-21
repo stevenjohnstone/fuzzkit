@@ -1,0 +1,68 @@
+name: Upstream Fuzzing Finding
+description: Track a single non-security upstream bug finding with minimal reproducer and crash details (for linking from upstream omnibus issues).
+title: "[finding] <target>: <short crash summary>"
+labels: ["finding", "upstream:unreported"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        > **Public non-security findings only.** Do not file potential security or embargoed vulnerabilities here—follow [`SECURITY.md`](../../SECURITY.md) for coordinated disclosure.
+  - type: input
+    id: target
+    attributes:
+      label: Target Project
+      description: Upstream repository or gem name (e.g. `tenderlove/zruby`, `mruby/mruby`, `ohler55/ox`)
+      placeholder: owner/repo
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version / Commit SHA
+      description: Exact git SHA or gem version where the crash reproduces
+      placeholder: e.g. abc1234 or v1.2.3
+    validations:
+      required: true
+  - type: input
+    id: campaign
+    attributes:
+      label: Campaign / Run ID
+      description: fuzzkit campaign or run that discovered this finding (optional)
+      placeholder: e.g. zruby-stable-overnight
+    validations:
+      required: false
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal Reproducer
+      description: Standalone minimal input and command to reproduce the issue
+      placeholder: |
+        ```ruby
+        # minimal reproducer
+        ```
+        Command: `...`
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: Crash Output / Backtrace / Sanitizer Report
+      description: Symbolized panic, ASan/UBSan report, assertion failure, or differential output
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: Root Cause / Triage Notes
+      description: Optional diagnosis, cluster size, or bisection result
+    validations:
+      required: false
+  - type: input
+    id: upstream
+    attributes:
+      label: Upstream Issue / PR
+      description: Link to the upstream issue, omnibus report, or fixing PR once filed
+      placeholder: https://github.com/owner/repo/issues/...
+    validations:
+      required: false
