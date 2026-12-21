@@ -44,9 +44,9 @@ This repository's issue tracker is used for two distinct kinds of issues:
 1. **Issues in `fuzzkit` itself** (bugs in the fuzzer, runtime, triage pipeline, or DSL; feature requests; roadmap items) — open a standard issue with labels such as `bug`, `enhancement`, or `roadmap`.
 2. **Upstream fuzzing findings** (non-security bugs discovered *in external target projects* while fuzzing) — use the [`Upstream Fuzzing Finding`](.github/ISSUE_TEMPLATE/finding.yml) template with `finding`, `target:*`, and `upstream:*` labels so each finding has a uniform permalink to link from a grouped upstream omnibus issue. *(Never file undisclosed security vulnerabilities here; see [`SECURITY.md`](SECURITY.md).)*
 
-### AI-Generated Issues & Human Review
+### AI-Generated Findings & Human Review
 
-- Any issue created or drafted by an AI agent in this repository (whether a `fuzzkit` issue or an upstream `finding`) **must** include the `ai-generated` label (kept permanently for transparency) and a brief disclosure note.
-- AI agents **must never** apply the `human-reviewed` label—that label is reserved strictly for a human reviewer after verifying the content (and, for `finding` issues, the minimal reproducer, root cause, and non-security disclosure scope).
-- Unreviewed AI drafts can be filtered with `is:open label:ai-generated -label:human-reviewed`.
+- Any upstream `finding` issue created or drafted by an AI agent in this repository **must** include the `ai-generated` label (kept permanently for transparency) and a brief disclosure note.
+- AI agents **must never** apply the `human-reviewed` label—that label is reserved strictly for a human reviewer after verifying the minimal reproducer, root cause, and non-security disclosure scope.
+- Unreviewed AI finding drafts can be filtered with `is:open label:finding label:ai-generated -label:human-reviewed`.
 - Only `human-reviewed` `finding` issues may be linked into upstream omnibus issues.
