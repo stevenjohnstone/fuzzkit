@@ -91,7 +91,7 @@ RubyFuzzer.campaign "cruby-exec" do
   fuzzer "fuzz.cruby.fast",      shape: :cruby_exec, ruby: :cruby, prism: :prism_a, jit: "none", vm_check: false, sanitizers: [],             afl: :pcguard
   fuzzer "fuzz.cruby.bug",       shape: :cruby_exec, ruby: :cruby, prism: :prism_a, jit: "none", vm_check: false, sanitizers: [],             afl: :pcguard, bug_pass: %i[scalar slack]
   fuzzer "fuzz.cruby.cmplog",    shape: :cruby_exec, ruby: :cruby, prism: :prism_a, jit: "none", vm_check: false, sanitizers: [],             afl: :cmplog
-  fuzzer "fuzz.cruby.ppc",       shape: :cruby_exec, ruby: :cruby, prism: :prism_a, arch: "ppc", jit: "none", vm_check: true, sanitizers: [:ubsan], afl: :pcguard
+  fuzzer "fuzz.cruby.ppc",       shape: :cruby_exec, ruby: :cruby, prism: :prism_a, arch: "ppc", jit: "none", vm_check: true, sanitizers: [:ubsan], afl: :pcguard, cflags: %w[-fsanitize-ignorelist=/ruby-fuzzer/harnesses/cruby/ubsan_ignorelist_ppc.txt]
 
   sync_group "afl", dir: "afl", primary: true
   sync_group "afl-large", dir: "afl-large"

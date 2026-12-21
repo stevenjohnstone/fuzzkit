@@ -1,0 +1,9 @@
+# Known big-endian-only C UB in CRuby ext/digest/md5/md5.c:217:
+#   md5_process computes `(xp[3] << 24)` where `xp` is `const uint8_t *`,
+#   which promotes to signed `int` and shifts into the sign bit when xp[3] >= 0x80
+#   (shift-base). Tracked in https://github.com/stevenjohnstone/fuzzkit/issues/19.
+# Scoped strictly to [shift-base] and fun:md5_process so all other UBSan checks
+# and all other functions remain fully active on 32-bit big-endian ppc.
+
+[shift-base]
+fun:md5_process
