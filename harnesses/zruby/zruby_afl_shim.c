@@ -281,8 +281,10 @@ int main(int argc, char **argv) {
     return 1;
   }
 
-  /* Standalone reproducer mode when a file path argument is passed */
-  if (argc > 1 && strcmp(argv[1], "-") != 0) {
+  /* Standalone reproducer mode when a file path argument is passed (skip when
+   * invoked under AFL++ forkserver/afl-cmin/afl-showmap, which may pass "@@"). */
+  if (argc > 1 && strcmp(argv[1], "-") != 0 && strcmp(argv[1], "@@") != 0 &&
+      getenv("__AFL_SHM_ID") == NULL) {
     for (int i = 1; i < argc; i++) {
       FILE *fp = fopen(argv[i], "rb");
       if (!fp) {
