@@ -7,7 +7,7 @@ module RubyFuzzer
       if File.file?(VERSION_FILE) && File.read(VERSION_FILE) =~ /VERSION\s*=\s*["']([^"']+)["']/
         Regexp.last_match(1)
       else
-        "0.1.0"
+        raise "Unable to determine FuzzKit::VERSION from #{VERSION_FILE}"
       end
     end
     DEFAULT_DOCKER_IMAGE = ENV.fetch("FUZZ_DOCKER_IMAGE", "ruby-fuzzer")

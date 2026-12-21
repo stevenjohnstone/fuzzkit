@@ -176,4 +176,16 @@ class FuzzKitTest < Minitest::Test
       ENV.delete("FUZZKIT_REPLAY_FILE")
     end
   end
+
+  def test_init_container_renders_current_version_in_dockerfile
+    require_relative "../lib/fuzzkit/cli"
+    Dir.mktmpdir do |dir|
+      Dir.chdir(dir) do
+        capture_io { FuzzKit::CLI.new(["init", "h.rb", "--container"]).run }
+        dockerfile = File.read(File.join(dir, "Dockerfile.fuzz"))
+        assert_includes dockerfile, "FROM ghcr.io/stevenjohnstone/fuzzkit:v#{FuzzKit::VERSION}"
+        refute_includes dockerfile, "{{VERSION}}"
+      end
+    end
+  end
 end

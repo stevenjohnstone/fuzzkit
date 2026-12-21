@@ -18,9 +18,76 @@ permissions:
   contents: read
 
 jobs:
+  check-container:
+    name: Verify Version & Check GHCR Image
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    outputs:
+      exists: ${{ steps.check.outputs.exists }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Verify release tag matches gem version
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          ruby -e '
+            require_relative "gems/fuzzkit/lib/fuzzkit/version"
+            spec = Gem::Specification.load("gems/fuzzkit/fuzzkit.gemspec")
+            expected = "v#{FuzzKit::VERSION}"
+            abort("Tag #{ENV["TAG"]} != FuzzKit::VERSION (#{expected})") unless ENV["TAG"] == expected
+            abort("Gemspec version #{spec.version} != FuzzKit::VERSION (#{FuzzKit::VERSION})") unless spec.version.to_s == FuzzKit::VERSION
+            puts "OK: tag #{expected} matches fuzzkit #{FuzzKit::VERSION}"
+          '
+
+      - name: Log in to GHCR
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Check if sha-<12> or release tag already exists in GHCR
+        id: check
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+          IMAGE: ghcr.io/${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          IMAGE_LC="${IMAGE,,}"
+          SHORT_SHA="${SHA::12}"
+          SRC_REF="${IMAGE_LC}:sha-${SHORT_SHA}"
+          if docker buildx imagetools inspect "${SRC_REF}" >/dev/null 2>&1; then
+            echo "Found existing ${SRC_REF} in GHCR; skipping container build."
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          elif [ "${{ github.event_name }}" = "workflow_dispatch" ] && docker buildx imagetools inspect "${IMAGE_LC}:${TAG}" >/dev/null 2>&1; then
+            echo "Manual dispatch: found existing ${IMAGE_LC}:${TAG} in GHCR; skipping container build."
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "${SRC_REF} not in GHCR yet; will build container image before tagging ${TAG}."
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  build-container:
+    name: Build GHCR Image (if missing)
+    needs: [check-container]
+    if: needs.check-container.outputs.exists != 'true'
+    uses: ./.github/workflows/container.yml
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+
   tag-container:
     name: Tag & Sign GHCR Image
     runs-on: ubuntu-latest
+    needs: [check-container, build-container]
+    if: always() && needs.check-container.result == 'success' && (needs.build-container.result == 'success' || needs.build-container.result == 'skipped')
     permissions:
       contents: read
       packages: write
@@ -42,19 +109,6 @@ jobs:
 
       - name: Install ORAS
         uses: oras-project/setup-oras@7aaaa39a92a58d993bf61fb110ec1fe52ce4b965 # v2.0.5
-
-      - name: Verify release tag matches gem version
-        env:
-          TAG: ${{ inputs.tag || github.ref_name }}
-        run: |
-          ruby -e '
-            require_relative "gems/fuzzkit/lib/fuzzkit/version"
-            spec = Gem::Specification.load("gems/fuzzkit/fuzzkit.gemspec")
-            expected = "v#{FuzzKit::VERSION}"
-            abort("Tag #{ENV["TAG"]} != FuzzKit::VERSION (#{expected})") unless ENV["TAG"] == expected
-            abort("Gemspec version #{spec.version} != FuzzKit::VERSION (#{FuzzKit::VERSION})") unless spec.version.to_s == FuzzKit::VERSION
-            puts "OK: tag #{expected} matches fuzzkit #{FuzzKit::VERSION}"
-          '
 
       - name: Tag and sign multi-arch manifest with release version
         id: tag

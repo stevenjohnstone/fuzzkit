@@ -82,7 +82,9 @@ module FuzzKit
       if with_docker
         tmpl = File.expand_path("../../templates/Dockerfile.fuzz", __dir__)
         dst = "Dockerfile.fuzz"
-        FileUtils.cp(tmpl, dst) unless File.exist?(dst)
+        unless File.exist?(dst)
+          File.write(dst, File.read(tmpl).gsub("{{VERSION}}", FuzzKit::VERSION))
+        end
         puts "Created #{dst}"
       end
     end

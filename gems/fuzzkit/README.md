@@ -1,6 +1,6 @@
 # fuzzkit
 
-Coverage-guided AFL++ persistent-mode fuzzing for **Ruby libraries, gems, and C extensions**. Write one `fuzz/campaign.rb` and get a full suite of containerized CLI commands for free—multi-worker fleets, live `tmux` and HTTP monitoring, automated crash triage and clustering, LLVM coverage, HTML reports, crash exploration, and custom project plugins—backed by `ghcr.io/stevenjohnstone/fuzzkit:v0.1.0` with zero local AFL++ or Clang setup.
+Coverage-guided AFL++ persistent-mode fuzzing for **Ruby libraries, gems, and C extensions**. Write one `fuzz/campaign.rb` and get a full suite of containerized CLI commands for free—multi-worker fleets, live `tmux` and HTTP monitoring, automated crash triage and clustering, LLVM coverage, HTML reports, crash exploration, and custom project plugins—backed by `ghcr.io/stevenjohnstone/fuzzkit` with zero local AFL++ or Clang setup.
 
 - **Campaign DSL & free CLI toolkit (`fuzzkit campaign`)**: Declare a target once in `fuzz/campaign.rb` and immediately run `run`, `attach`, `stats`, `logs`, `stop`, `report`, `coverage`, `retriage`, `verify`, `inspect`, `publish`, `validate`, `explore-crash`, `stability-check`, and your own `fuzz/cmds/*.rb` plugins—everything executes inside a Linux container automatically.
 - **Load-time Prism AST instrumentation**: Rewrites targeted `.rb` files on `require` to emit sequential AFL++ edge IDs (`FuzzKit::Native.edge`) and auto-extracts string literals into an AFL++ dictionary.
@@ -23,7 +23,7 @@ cd fuzzkit/gems/fuzzkit
 gem build fuzzkit.gemspec && gem install ./fuzzkit-*.gem
 ```
 
-**Requirements:** Ruby 3.3+ and a container runtime — on Apple Silicon, [**Apple `container`**](https://github.com/apple/container) or **Docker** (on Linux, **Docker** or **Podman**). Both `fuzzkit campaign` and `fuzzkit fuzz` pull and run inside `ghcr.io/stevenjohnstone/fuzzkit:v0.1.0` automatically (AFL++, LLVM, Clang, prebuilt CRuby `nosan`/`ubsan`/`asan`, `tmux`, and the campaign runtime are all inside). Pass `--native` to `fuzzkit fuzz` if you have AFL++ installed locally.
+**Requirements:** Ruby 3.3+ and a container runtime — on Apple Silicon, [**Apple `container`**](https://github.com/apple/container) or **Docker** (on Linux, **Docker** or **Podman**). Both `fuzzkit campaign` and `fuzzkit fuzz` pull and run inside `ghcr.io/stevenjohnstone/fuzzkit:v<version>` automatically (AFL++, LLVM, Clang, prebuilt Ruby `nosan`/`asan`, `tmux`, and the campaign runtime are all inside). Pass `--native` to `fuzzkit fuzz` if you have AFL++ installed locally.
 
 ---
 
@@ -322,4 +322,4 @@ RUBYLIB=ext/obstacle_ext OBSTACLE_ONLY=3 fuzzkit fuzz harness.rb -i seeds -o .fu
 
 ### Container Mode (Default)
 
-Both `fuzzkit campaign` and `fuzzkit fuzz` run inside a Linux container (`ghcr.io/stevenjohnstone/fuzzkit:v0.1.0` by default) with AFL++ and Clang preinstalled, mounting your current directory at `/work` — no local AFL++ or Clang required. It auto-detects **Apple `container`** → **`docker`**, or you can pick one explicitly with `--runtime container|docker|podman` (`FUZZKIT_RUNTIME`). Pass `--native` (or `--no-container`) to `fuzzkit fuzz` to run directly against a local AFL++ install.
+Both `fuzzkit campaign` and `fuzzkit fuzz` run inside a Linux container (`ghcr.io/stevenjohnstone/fuzzkit:v<version>` by default, matching your installed gem version) with AFL++ and Clang preinstalled, mounting your current directory at `/work` — no local AFL++ or Clang required. It auto-detects **Apple `container`** → **`docker`**, or you can pick one explicitly with `--runtime container|docker|podman` (`FUZZKIT_RUNTIME`). Pass `--native` (or `--no-container`) to `fuzzkit fuzz` to run directly against a local AFL++ install.
