@@ -186,34 +186,113 @@ module RubyFuzzer
       end
     end
 
-    def ensure_docker_image!(fuzz_root: Topology.locate_fuzz_root, build_dir: nil, image: default_image, ruby_git_ref: ENV["RUBY_GIT_REF"], prism_git_ref: ENV["PRISM_GIT_REF"], force: false, dry_run: false, logs_dir: nil, emit_cached: false)
+    def image_config_for(ctx, fuzz_root: nil)
+      root = fuzz_root || (ctx && ctx[:fuzz_root]) || Topology.locate_fuzz_root
+      raw = ctx.is_a?(Hash) ? (ctx.dig(:plan, "container") || ctx.dig(:ir, "container")) : nil
+      raw = {} unless raw.is_a?(Hash)
+
+      env_img = ENV["FUZZ_DOCKER_IMAGE"].to_s.strip
+      cf_rel = raw["containerfile"].to_s.strip
+      cf_abs = cf_rel.empty? ? File.join(root, "container", "Containerfile") : File.expand_path(cf_rel, root)
+      default_cf = File.expand_path(File.join(root, "container", "Containerfile"))
+      derived = env_img.empty? && cf_abs != default_cf
+
+      img = if !env_img.empty?
+              env_img
+            elsif !raw["image"].to_s.strip.empty?
+              raw["image"].to_s.strip
+            elsif derived
+              base = File.basename(cf_abs).downcase.gsub(/[^a-z0-9_.-]+/, "-")
+              "ruby-fuzzer-#{base}:latest"
+            else
+              default_image
+            end
+
+      ctx_rel = raw["context"].to_s.strip
+      ctx_abs = ctx_rel.empty? ? root : File.expand_path(ctx_rel, root)
+      bargs = raw["build_args"].is_a?(Hash) ? raw["build_args"].transform_keys(&:to_s).transform_values(&:to_s) : {}
+
+      {
+        image: img,
+        containerfile: cf_abs,
+        context: ctx_abs,
+        build_args: bargs,
+        derived: derived
+      }
+    end
+
+    def image_stamp_path(fuzz_root, image)
+      if image == default_image
+        File.join(fuzz_root, "build", ".fuzz.docker.#{ContainerRuntime.runtime_name}.stamp")
+      else
+        slug = image.to_s.downcase.gsub(/[^a-z0-9_.-]+/, "_")
+        File.join(fuzz_root, "build", ".fuzz.docker.#{ContainerRuntime.runtime_name}.#{slug}.stamp")
+      end
+    end
+
+    def ensure_docker_image!(fuzz_root: Topology.locate_fuzz_root, build_dir: nil, ctx: nil, image: nil, containerfile: nil, context: nil, build_args: nil, ruby_git_ref: ENV["RUBY_GIT_REF"], prism_git_ref: ENV["PRISM_GIT_REF"], force: false, dry_run: false, logs_dir: nil, emit_cached: false)
       return true if in_docker?
 
-      containerfile = File.join(fuzz_root, "container", "Containerfile")
-      raise CampaignError, "Containerfile not found at #{containerfile}" unless File.file?(containerfile)
+      cfg = ctx ? image_config_for(ctx, fuzz_root: fuzz_root) : nil
+      eff_image = (image && !image.to_s.strip.empty?) ? image.to_s.strip : (cfg ? cfg[:image] : default_image)
+      eff_cf = if containerfile && !containerfile.to_s.strip.empty?
+                 File.expand_path(containerfile.to_s, fuzz_root)
+               elsif cfg
+                 cfg[:containerfile]
+               else
+                 File.join(fuzz_root, "container", "Containerfile")
+               end
+      eff_context = (context && !context.to_s.strip.empty?) ? File.expand_path(context.to_s, fuzz_root) : (cfg ? cfg[:context] : fuzz_root)
+      eff_bargs = (cfg ? cfg[:build_args].dup : {}).merge(build_args.is_a?(Hash) ? build_args.transform_keys(&:to_s).transform_values(&:to_s) : {})
+      default_cf = File.expand_path(File.join(fuzz_root, "container", "Containerfile"))
+      is_derived = File.expand_path(eff_cf) != default_cf
 
-      stamp = File.join(fuzz_root, "build", ".fuzz.docker.#{ContainerRuntime.runtime_name}.stamp")
+      raise CampaignError, "Containerfile not found at #{eff_cf}" unless File.file?(eff_cf)
+
+      base_id = nil
+      if is_derived && File.read(eff_cf).match?(/^\s*FROM\s+\$\{?BASE_IMAGE\}?/i)
+        ensure_docker_image!(
+          fuzz_root: fuzz_root,
+          build_dir: build_dir,
+          image: default_image,
+          containerfile: default_cf,
+          force: force,
+          dry_run: dry_run,
+          logs_dir: logs_dir,
+          emit_cached: emit_cached
+        )
+        eff_bargs["BASE_IMAGE"] ||= default_image
+        base_id = docker_image_id(eff_bargs["BASE_IMAGE"])
+      end
+
+      stamp = image_stamp_path(fuzz_root, eff_image)
       ref_val = ruby_git_ref.to_s.strip
       prism_ref_val = prism_git_ref.to_s.strip
       sync_script = File.join(fuzz_root, "container", "sync_prism_into_ruby.rb")
+      prebuilt_script = File.join(fuzz_root, "container", "build_prebuilt_rubies.sh")
       sync_src = File.file?(sync_script) ? File.read(sync_script) : ""
-      digest = Digest::SHA256.hexdigest(File.read(containerfile) + "\n" + sync_src + "\nRUBY_GIT_REF=#{ref_val}\nPRISM_GIT_REF=#{prism_ref_val}\n")
-      existing_id = docker_image_id(image)
+      prebuilt_src = File.file?(prebuilt_script) ? File.read(prebuilt_script) : ""
+      sorted_bargs = eff_bargs.sort.map { |k, v| "#{k}=#{v}" }.join("\n")
+      digest = Digest::SHA256.hexdigest(
+        File.read(eff_cf) + "\n" + sync_src + "\n" + prebuilt_src +
+        "\nBASE_ID=#{base_id}\nRUBY_GIT_REF=#{ref_val}\nPRISM_GIT_REF=#{prism_ref_val}\n#{sorted_bargs}\n"
+      )
+      existing_id = docker_image_id(eff_image)
       stamp_lines = File.file?(stamp) ? File.read(stamp).lines.map(&:strip) : []
       prev_digest = stamp_lines[0]
       prev_id = stamp_lines[1]
 
       up_to_date = !force && !existing_id.nil? && !existing_id.empty? && File.file?(stamp) && (prev_digest.to_s.empty? || prev_digest == digest)
       if up_to_date
-        Progress.cached("Container image '#{image}' up to date (#{ContainerRuntime.runtime_name})") if emit_cached && !dry_run
+        Progress.cached("Container image '#{eff_image}' up to date (#{ContainerRuntime.runtime_name})") if emit_cached && !dry_run
         return true
       end
 
       pulled = false
-      if should_pull_registry_image?(fuzz_root: fuzz_root, image: image, force: force, ruby_git_ref: ref_val, prism_git_ref: prism_ref_val)
+      if !is_derived && should_pull_registry_image?(fuzz_root: fuzz_root, image: eff_image, force: force, ruby_git_ref: ref_val, prism_git_ref: prism_ref_val)
         reg_image = ENV.fetch("FUZZ_REGISTRY_IMAGE", DEFAULT_REGISTRY_IMAGE).to_s.strip
         p_cmd = ContainerRuntime.pull_cmd(reg_image)
-        t_cmd = ContainerRuntime.tag_cmd(reg_image, image)
+        t_cmd = ContainerRuntime.tag_cmd(reg_image, eff_image)
         if dry_run
           puts "[dry-run] #{p_cmd.map { |t| Shellwords.escape(t) }.join(' ')} && #{t_cmd.map { |t| Shellwords.escape(t) }.join(' ')} (fallback: local build)"
           return true
@@ -222,9 +301,9 @@ module RubyFuzzer
         rel = Topology.path_relative_or_abs(log_abs, fuzz_root)
         display_log = rel.start_with?("/") ? rel : "./#{rel}"
         begin
-          Progress.stage("Pull container image #{reg_image} (#{ContainerRuntime.runtime_name})", log_path: log_abs, display_log: display_log, done_message: "Pulled '#{reg_image}' -> '#{image}' (#{ContainerRuntime.runtime_name})") do |stage|
+          Progress.stage("Pull container image #{reg_image} (#{ContainerRuntime.runtime_name})", log_path: log_abs, display_log: display_log, done_message: "Pulled '#{reg_image}' -> '#{eff_image}' (#{ContainerRuntime.runtime_name})") do |stage|
             stage.exec_stream(*p_cmd, fail_message: "Pull failed for '#{reg_image}'")
-            stage.exec_stream(*t_cmd, fail_message: "Tag failed for '#{reg_image}' -> '#{image}'") if reg_image != image
+            stage.exec_stream(*t_cmd, fail_message: "Tag failed for '#{reg_image}' -> '#{eff_image}'") if reg_image != eff_image
           end
           pulled = true
         rescue CampaignError => e
@@ -233,11 +312,12 @@ module RubyFuzzer
       end
 
       unless pulled
+        merged_bargs = eff_bargs.merge("RUBY_GIT_REF" => ref_val, "PRISM_GIT_REF" => prism_ref_val)
         cmd = ContainerRuntime.build_cmd(
-          image: image,
-          containerfile: containerfile,
-          context: fuzz_root,
-          build_args: { "RUBY_GIT_REF" => ref_val, "PRISM_GIT_REF" => prism_ref_val }
+          image: eff_image,
+          containerfile: eff_cf,
+          context: eff_context,
+          build_args: merged_bargs
         )
 
         if dry_run
@@ -248,13 +328,13 @@ module RubyFuzzer
         log_abs = logs_dir ? File.join(logs_dir, "docker-build.log") : File.join(Topology.default_build_dir(fuzz_root), "docker-build.log")
         rel = Topology.path_relative_or_abs(log_abs, fuzz_root)
         display_log = rel.start_with?("/") ? rel : "./#{rel}"
-        Progress.stage("Build container image #{image} (#{ContainerRuntime.runtime_name})", log_path: log_abs, display_log: display_log, done_message: "Container image '#{image}' ready (#{ContainerRuntime.runtime_name})") do |stage|
-          stage.exec_stream(*cmd, env: { "BUILDKIT_PROGRESS" => "plain" }, fail_message: "Container image build failed for '#{image}' (#{ContainerRuntime.runtime_name})")
+        Progress.stage("Build container image #{eff_image} (#{ContainerRuntime.runtime_name})", log_path: log_abs, display_log: display_log, done_message: "Container image '#{eff_image}' ready (#{ContainerRuntime.runtime_name})") do |stage|
+          stage.exec_stream(*cmd, env: { "BUILDKIT_PROGRESS" => "plain" }, fail_message: "Container image build failed for '#{eff_image}' (#{ContainerRuntime.runtime_name})")
         end
         prune_dangling_images!
       end
 
-      new_id = docker_image_id(image)
+      new_id = docker_image_id(eff_image)
       prior_id = (existing_id && !existing_id.empty?) ? existing_id : prev_id
       if new_id && !new_id.empty? && prior_id && !prior_id.empty? && new_id != prior_id
         invalidate_docker_dependent_caches!(fuzz_root: fuzz_root, build_dir: build_dir)
@@ -288,7 +368,7 @@ module RubyFuzzer
     def containerfile_dirty?(fuzz_root)
       return false unless File.directory?(File.join(fuzz_root, ".git"))
 
-      out, _err, st = Open3.capture3("git", "-C", fuzz_root, "status", "--porcelain", "--", "container/Containerfile", "container/sync_prism_into_ruby.rb")
+      out, _err, st = Open3.capture3("git", "-C", fuzz_root, "status", "--porcelain", "--", "container/Containerfile", "container/build_prebuilt_rubies.sh", "container/sync_prism_into_ruby.rb")
       st.success? && !out.strip.empty?
     rescue SystemCallError
       false
@@ -310,7 +390,7 @@ module RubyFuzzer
         "ruby_fuzzer.run_id" => ctx[:run_id]
       }
       ContainerRuntime.run_cmd(
-        image: default_image,
+        image: image_config_for(ctx)[:image],
         cmd_args: cmd_args,
         interactive: interactive,
         detach: detach,

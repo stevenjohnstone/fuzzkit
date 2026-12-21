@@ -21,6 +21,7 @@ $LOAD_PATH.unshift(fuzz_lib) unless $LOAD_PATH.include?(fuzz_lib)
 require "ruby_fuzzer"
 
 RubyFuzzer.campaign("zruby-exec") do
+  container containerfile: "container/Containerfile.cruby", image: "fuzzkit-cruby:latest"
   workspace "tmp/fuzz-zruby"
 
   zruby_repo = ENV.fetch("ZRUBY_REPO", "https://github.com/tenderlove/zruby.git")

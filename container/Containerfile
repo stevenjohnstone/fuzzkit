@@ -8,6 +8,9 @@ ENV LC_CTYPE=C.UTF-8
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
         sudo \
+        curl \
+        ca-certificates \
+        xz-utils \
         libglib2.0-dev \
         libyaml-dev \
         libz-dev \
@@ -40,72 +43,20 @@ RUN git clone https://github.com/googleprojectzero/halfempty \
 
 ENV PATH="/usr/lib/llvm-${LLVM_VERSION}/bin:${PATH}"
 
-# Install 32-bit cross-toolchains and QEMU user emulators before building CRuby
-# so bumping RUBY_GIT_REF preserves cached apt/toolchain Docker layers.
-RUN apt-get update && apt-get install -y --no-install-recommends \
-        qemu-user \
-        gdb-multiarch \
-        gcc-arm-linux-gnueabihf \
-        libc6-dev-armhf-cross \
-        libubsan1-armhf-cross \
-        libasan8-armhf-cross \
-        gcc-powerpc-linux-gnu \
-        libc6-dev-powerpc-cross \
-        libubsan1-powerpc-cross \
-        libasan8-powerpc-cross \
-    && rm -rf /var/lib/apt/lists/*
-
-# Install pinned Rust toolchain (>= 1.85.0 required for CRuby YJIT + ZJIT)
-ARG RUST_VERSION=1.88.0
-ENV RUSTUP_HOME=/usr/local/rustup \
-    CARGO_HOME=/usr/local/cargo \
-    PATH="/usr/local/cargo/bin:${PATH}"
-RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates \
-    && curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
-       | sh -s -- -y --no-modify-path --profile minimal --default-toolchain "${RUST_VERSION}" \
-    && chmod -R a+rX "${RUSTUP_HOME}" "${CARGO_HOME}" \
-    && rm -rf /var/lib/apt/lists/*
-
-# Pin explicit ruby/ruby and ruby/prism commit SHAs (or override with
-# RUBY_GIT_REF=... / PRISM_GIT_REF=...). Syncing mainline Prism into CRuby
-# ensures `ruby --parser=prism` and `ruby -rprism` in the container match the
-# upstream Prism target under test.
-# Targets at other refs can also be built incrementally into build/targets/ruby/.
-ARG RUBY_GIT_REF=b43c5d7f6e19f52c918d2f6c554b38061cb005e8
-ARG PRISM_GIT_REF=c8bed4a27b52443d62ff79371280104f35a97ee5
+# Install a stable Ruby release for running the framework and prebuilding
+# /opt/ruby-afl/{nosan,asan}.
+ARG RUBY_VERSION=4.0.1
 ENV RUBY_ORACLE_DIR=/opt/ruby
-COPY container/sync_prism_into_ruby.rb /tmp/sync_prism_into_ruby.rb
-RUN apt-get update && apt-get install -y --no-install-recommends ruby \
-    && git init /opt/ruby \
-    && git -C /opt/ruby fetch --depth=1 https://github.com/ruby/ruby.git "${RUBY_GIT_REF}" \
-    && git -C /opt/ruby checkout FETCH_HEAD \
-    && git init /tmp/prism \
-    && git -C /tmp/prism fetch --depth=1 https://github.com/ruby/prism.git "${PRISM_GIT_REF}" \
-    && git -C /tmp/prism checkout FETCH_HEAD \
-    && ruby /tmp/sync_prism_into_ruby.rb /tmp/prism /opt/ruby \
-    && cd /opt/ruby && ./autogen.sh && ./configure --disable-install-doc && make && make install \
-    && apt-get purge -y ruby && apt-get autoremove -y && rm -rf /var/lib/apt/lists/* && hash -r \
-    && sed -i 's|^BASERUBY = .*|BASERUBY = /usr/local/bin/ruby --disable=gems|' /opt/ruby/Makefile \
-    && git config --system --add safe.directory /opt/ruby \
-    && cd /tmp/prism && ruby templates/template.rb \
-    && gem build prism.gemspec \
-    && gem install --no-document --force prism-*.gem \
-    && cd / && rm -rf /tmp/prism /tmp/sync_prism_into_ruby.rb
-
-RUN gem install --no-document concurrent-ruby:1.3.8
-
-# Build a stock (unpatched) VM_CHECK_MODE=1 CRuby installed under /opt/ruby-vmcheck
-# and exposed as /usr/local/bin/ruby.vmcheck for verifying VM_CHECK_MODE assertions.
-RUN mkdir -p /tmp/ruby-vmcheck \
-    && cp -a /opt/ruby/. /tmp/ruby-vmcheck/ \
-    && make -C /tmp/ruby-vmcheck distclean \
-    && cd /tmp/ruby-vmcheck \
-    && ./configure --prefix=/opt/ruby-vmcheck --disable-install-doc --enable-yjit --enable-zjit cppflags="-DVM_CHECK_MODE=1" \
+RUN RUBY_MINOR="$(printf '%s' "${RUBY_VERSION}" | cut -d. -f1,2)" \
+    && mkdir -p /opt/ruby \
+    && curl -fsSL "https://cache.ruby-lang.org/pub/ruby/${RUBY_MINOR}/ruby-${RUBY_VERSION}.tar.xz" \
+       | tar -xJ --strip-components=1 -C /opt/ruby \
+    && cd /opt/ruby \
+    && ./configure --disable-install-doc --disable-yjit --disable-zjit \
     && make \
     && make install \
-    && ln -sf /opt/ruby-vmcheck/bin/ruby /usr/local/bin/ruby.vmcheck \
-    && cd / \
-    && rm -rf /tmp/ruby-vmcheck
+    && hash -r \
+    && gem install --no-document concurrent-ruby:1.3.8 mini_portile2
 
 RUN apt-get update && apt-get install -y --no-install-recommends ccache \
     && mkdir -p /ccache && chown $USERNAME:$USERNAME /ccache \
@@ -125,14 +76,13 @@ RUN grep -qF '#define MAP_SIZE_IJON_MAP 65536' /AFLplusplus/include/config.h \
     && make -C /AFLplusplus clean && make -C /AFLplusplus source-only && make -C /AFLplusplus install
 
 RUN apt-get update && apt-get install -y --no-install-recommends libxml2-dev libxslt1-dev \
-    && rm -rf /var/lib/apt/lists/* \
-    && gem install --no-document mini_portile2
+    && rm -rf /var/lib/apt/lists/*
 
-# Prebuilt static CRuby trees (/opt/ruby-afl/{nosan,ubsan,asan}) for instant
-# :ruby_afl gem campaign builds without recompiling CRuby per campaign.
+# Prebuilt static Ruby trees (/opt/ruby-afl/{nosan,asan}) for instant
+# :ruby_afl gem campaign builds without recompiling Ruby per campaign.
 COPY container/build_prebuilt_rubies.sh /tmp/build_prebuilt_rubies.sh
 RUN chmod +x /tmp/build_prebuilt_rubies.sh \
-    && /tmp/build_prebuilt_rubies.sh /opt/ruby /opt/ruby-afl \
+    && PREBUILT_VARIANTS="nosan asan" /tmp/build_prebuilt_rubies.sh /opt/ruby /opt/ruby-afl \
     && rm -f /tmp/build_prebuilt_rubies.sh
 
 # Bake the ruby-fuzzer framework into /opt/ruby-fuzzer and install the standalone

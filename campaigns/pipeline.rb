@@ -34,6 +34,7 @@ large_max_input = Integer(non_empty_env.call("FUZZ_LARGE_MAX_INPUT_SIZE") || non
 max_allocated_mb = Integer(non_empty_env.call("FUZZ_MAX_ALLOCATED") || "256")
 
 RubyFuzzer.campaign "cruby-pipeline-fleet" do
+  container containerfile: "container/Containerfile.cruby", image: "fuzzkit-cruby:latest"
   workspace "tmp/fuzz-pipeline", build_dir: "tmp/fuzz-pipeline/build"
   defaults max_input_size: small_max_input, max_allocated_mb: max_allocated_mb
   after_run { report }

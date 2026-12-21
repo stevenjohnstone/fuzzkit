@@ -26,7 +26,6 @@ fuzz_lib = File.expand_path("../lib", __dir__)
 $LOAD_PATH.unshift(fuzz_lib) unless $LOAD_PATH.include?(fuzz_lib)
 require "ruby_fuzzer"
 
-DEFAULT_RUBY_REF = "b43c5d7f6e19f52c918d2f6c554b38061cb005e8"
 CBOR_DEFAULT_REPO = "https://github.com/cabo/cbor-ruby.git"
 CBOR_DEFAULT_REF = "a62ff824bc59335a2e6b659d83a6f0f07d91e84f"
 # TODO: remove temporary ruby/uri pin once DEFAULT_RUBY_REF bundles ruby/uri#287 (374d3b0).
@@ -88,10 +87,11 @@ RubyFuzzer.campaign "cbor_hybrid" do
   defaults max_input_size: max_raw_input
   after_run { report }
 
-  ruby :cruby,
-       repo: non_empty_env.call("RUBY_REPO") || RubyFuzzer::CampaignDSL::RUBY_DEFAULT_REPO,
-       ref: non_empty_env.call("RUBY_REF") || (ruby_dir ? nil : DEFAULT_RUBY_REF),
-       dir: ruby_dir
+ruby_ref = non_empty_env.call("RUBY_REF")
+ruby :cruby,
+     repo: non_empty_env.call("RUBY_REPO"),
+     ref: ruby_ref,
+     dir: ruby_dir || (ruby_ref ? nil : "/opt/ruby")
 
   gem_source :cbor,
              repo: non_empty_env.call("CBOR_REPO") || CBOR_DEFAULT_REPO,

@@ -172,4 +172,116 @@ class ContainerRuntimeTest < Minitest::Test
       end
     end
   end
+
+  def test_campaign_dsl_container_directive_and_compile
+    Dir.mktmpdir("ct-dsl") do |tmp|
+      campaign_rb = File.join(tmp, "custom.rb")
+      File.write(campaign_rb, <<~RUBY)
+        RubyFuzzer.campaign "cruby-layered-test" do
+          container containerfile: "container/Containerfile.cruby",
+                    image: "fuzzkit-cruby:latest",
+                    context: ".",
+                    build_args: { RUST_VERSION: "1.88.0" }
+          workspace "tmp/fuzz-test"
+          prism :p, ref: "HEAD"
+          corpus_generator :c, source: :p, fuzzer: "fuzz"
+          fuzzer "fuzz", shape: :prism_parse, source: :p
+          sync_group "afl"
+          worker :main, fuzzer: "fuzz", sync_group: "afl", afl_role: :main do
+            seeds from: :c
+          end
+        end
+      RUBY
+
+      ir, _path = RubyFuzzer::Topology.load_ir(campaign_rb)
+      assert_equal({
+        "image" => "fuzzkit-cruby:latest",
+        "containerfile" => "container/Containerfile.cruby",
+        "context" => ".",
+        "build_args" => { "RUST_VERSION" => "1.88.0" }
+      }, ir["container"])
+
+      RubyFuzzer::Topology.validate_ir!(ir)
+      plan = RubyFuzzer::Topology.compile_plan(ir)
+      assert_equal ir["container"], plan["container"]
+    end
+  end
+
+  def test_image_config_for_default_derived_and_env_override
+    fuzz_root = File.expand_path("../..", __dir__)
+    with_env("FUZZ_DOCKER_IMAGE" => nil) do
+      default_cfg = RubyFuzzer::Campaign.image_config_for({ fuzz_root: fuzz_root, plan: {} })
+      assert_equal "ruby-fuzzer", default_cfg[:image]
+      assert_equal File.join(fuzz_root, "container/Containerfile"), default_cfg[:containerfile]
+      refute default_cfg[:derived]
+
+      cruby_cfg = RubyFuzzer::Campaign.image_config_for(
+        {
+          fuzz_root: fuzz_root,
+          plan: {
+            "name" => "cruby-exec",
+            "container" => {
+              "containerfile" => "container/Containerfile.cruby",
+              "image" => "fuzzkit-cruby:latest",
+              "build_args" => { "RUBY_GIT_REF" => "deadbeef" }
+            }
+          }
+        }
+      )
+      assert_equal "fuzzkit-cruby:latest", cruby_cfg[:image]
+      assert_equal File.join(fuzz_root, "container/Containerfile.cruby"), cruby_cfg[:containerfile]
+      assert_equal({ "RUBY_GIT_REF" => "deadbeef" }, cruby_cfg[:build_args])
+      assert cruby_cfg[:derived]
+
+      auto_tag_cfg = RubyFuzzer::Campaign.image_config_for(
+        {
+          fuzz_root: fuzz_root,
+          plan: {
+            "name" => "My Custom App",
+            "container" => { "containerfile" => "container/Containerfile.cruby" }
+          }
+        }
+      )
+      assert_equal "ruby-fuzzer-containerfile.cruby:latest", auto_tag_cfg[:image]
+      assert auto_tag_cfg[:derived]
+    end
+
+    with_env("FUZZ_DOCKER_IMAGE" => "custom/override:dev") do
+      over_cfg = RubyFuzzer::Campaign.image_config_for(
+        {
+          fuzz_root: fuzz_root,
+          plan: { "container" => { "containerfile" => "container/Containerfile.cruby", "image" => "fuzzkit-cruby:latest" } }
+        }
+      )
+      assert_equal "custom/override:dev", over_cfg[:image]
+      refute over_cfg[:derived]
+    end
+  end
+
+  def test_ensure_docker_image_derived_dry_run_builds_base_then_child
+    fuzz_root = File.expand_path("../..", __dir__)
+    with_env("FUZZ_CONTAINER_RUNTIME" => "docker", "FUZZ_DOCKER_IMAGE" => nil, "FUZZ_IMAGE_PULL" => "0") do
+      ctx = {
+        fuzz_root: fuzz_root,
+        plan: {
+          "name" => "cruby-exec",
+          "container" => {
+            "containerfile" => "container/Containerfile.cruby",
+            "image" => "fuzzkit-cruby:latest"
+          }
+        }
+      }
+      out, _err = capture_io do
+        RubyFuzzer::Campaign.ensure_docker_image!(fuzz_root: fuzz_root, ctx: ctx, force: true, dry_run: true)
+      end
+      lines = out.lines.map(&:strip)
+      assert_equal 2, lines.size, "Expected base image build followed by derived build, got: #{lines.inspect}"
+      assert_includes lines[0], "-t ruby-fuzzer"
+      assert_includes lines[0], "container/Containerfile"
+      refute_includes lines[0], "Containerfile.cruby"
+      assert_includes lines[1], "-t fuzzkit-cruby:latest"
+      assert_includes lines[1], "Containerfile.cruby"
+      assert_includes Shellwords.split(lines[1]), "BASE_IMAGE=ruby-fuzzer"
+    end
+  end
 end

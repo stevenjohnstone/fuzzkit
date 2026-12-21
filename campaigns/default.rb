@@ -27,6 +27,7 @@ max_input_size = Integer(non_empty_env.call("FUZZ_MAX_INPUT_SIZE") || "1024")
 max_allocated_mb = Integer(non_empty_env.call("FUZZ_MAX_ALLOCATED") || "128")
 
 RubyFuzzer.campaign "default-prism-fleet" do
+  container containerfile: "container/Containerfile.cruby", image: "fuzzkit-cruby:latest"
   workspace "tmp/fuzz"
   defaults max_input_size: max_input_size, max_allocated_mb: max_allocated_mb
   after_run { report }

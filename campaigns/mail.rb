@@ -17,7 +17,6 @@ fuzz_lib = File.expand_path("../lib", __dir__)
 $LOAD_PATH.unshift(fuzz_lib) unless $LOAD_PATH.include?(fuzz_lib)
 require "ruby_fuzzer"
 
-DEFAULT_RUBY_REF = "b43c5d7f6e19f52c918d2f6c554b38061cb005e8"
 MAIL_DEFAULT_REPO = "https://github.com/mikel/mail.git"
 MAIL_DEFAULT_REF = "d645d7b5b7d03218b0bc8971ef041c991a63f5f7"
 MINI_MIME_DEFAULT_REPO = "https://github.com/discourse/mini_mime.git"
@@ -57,10 +56,11 @@ RubyFuzzer.campaign "mail" do
   defaults max_input_size: max_input
   after_run { report }
 
-  ruby :cruby,
-       repo: non_empty_env.call("RUBY_REPO") || RubyFuzzer::CampaignDSL::RUBY_DEFAULT_REPO,
-       ref: non_empty_env.call("RUBY_REF") || (ruby_dir ? nil : DEFAULT_RUBY_REF),
-       dir: ruby_dir
+ruby_ref = non_empty_env.call("RUBY_REF")
+ruby :cruby,
+     repo: non_empty_env.call("RUBY_REPO"),
+     ref: ruby_ref,
+     dir: ruby_dir || (ruby_ref ? nil : "/opt/ruby")
 
   gem_source :mail,
              repo: non_empty_env.call("MAIL_REPO") || MAIL_DEFAULT_REPO,

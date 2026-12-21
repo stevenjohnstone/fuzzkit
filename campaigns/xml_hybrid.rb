@@ -27,7 +27,6 @@ fuzz_lib = File.expand_path("../lib", __dir__)
 $LOAD_PATH.unshift(fuzz_lib) unless $LOAD_PATH.include?(fuzz_lib)
 require "ruby_fuzzer"
 
-DEFAULT_RUBY_REF = "b43c5d7f6e19f52c918d2f6c554b38061cb005e8"
 OX_REPO = "https://github.com/ohler55/ox.git"
 OX_REF = "bfebbd1cc711ff9a8367a57e6d66908a07e9e52f"
 NOKOGIRI_REPO = "https://github.com/sparklemotion/nokogiri.git"
@@ -101,10 +100,11 @@ RubyFuzzer.campaign "xml_hybrid" do
   defaults max_input_size: max_xml_input
   after_run { report }
 
-  ruby :cruby,
-       repo: non_empty_env.call("RUBY_REPO") || RubyFuzzer::CampaignDSL::RUBY_DEFAULT_REPO,
-       ref: non_empty_env.call("RUBY_REF") || (ruby_dir ? nil : DEFAULT_RUBY_REF),
-       dir: ruby_dir
+ruby_ref = non_empty_env.call("RUBY_REF")
+ruby :cruby,
+     repo: non_empty_env.call("RUBY_REPO"),
+     ref: ruby_ref,
+     dir: ruby_dir || (ruby_ref ? nil : "/opt/ruby")
 
   gem_source :ox,       repo: OX_REPO,       ref: OX_REF,       check: "ext/ox"
   gem_source :nokogiri, repo: NOKOGIRI_REPO, ref: NOKOGIRI_REF, check: "ext/nokogiri"

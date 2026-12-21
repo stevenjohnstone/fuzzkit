@@ -36,6 +36,7 @@ disable_peephole = non_empty_env.call("FUZZ_DISABLE_PEEPHOLE") || "0"
 base_compile_env = disable_peephole == "0" ? {} : { FUZZ_DISABLE_PEEPHOLE: disable_peephole }
 
 RubyFuzzer.campaign "cruby-compile-small" do
+  container containerfile: "container/Containerfile.cruby", image: "fuzzkit-cruby:latest"
   workspace "tmp/fuzz-compile-small", build_dir: "tmp/fuzz-compile-small/build"
   defaults max_input_size: max_input, max_allocated_mb: max_allocated_mb
   after_run { report }

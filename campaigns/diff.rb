@@ -53,6 +53,7 @@ max_allocated_mb = Integer(non_empty_env.call("FUZZ_MAX_ALLOCATED") || "256")
 run_duration = non_empty_env.call("FUZZ_DURATION")
 
 RubyFuzzer.campaign "diff-parse-y-fleet" do
+  container containerfile: "container/Containerfile.cruby", image: "fuzzkit-cruby:latest"
   workspace "tmp/fuzz-diff", build_dir: "tmp/fuzz-diff/build"
   duration run_duration if run_duration
   defaults max_input_size: small_max_input, max_allocated_mb: max_allocated_mb

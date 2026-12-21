@@ -29,6 +29,9 @@
     "workspace": {
       "$ref": "#/$defs/workspace"
     },
+    "container": {
+      "$ref": "#/$defs/container"
+    },
     "lifecycle": {
       "$ref": "#/$defs/lifecycle"
     },
@@ -88,6 +91,34 @@
     "identifier": {
       "type": "string",
       "pattern": "^[A-Za-z0-9_.-]+$"
+    },
+    "container": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "image": {
+          "type": "string",
+          "minLength": 1
+        },
+        "containerfile": {
+          "type": "string",
+          "minLength": 1
+        },
+        "context": {
+          "type": "string",
+          "minLength": 1
+        },
+        "build_args": {
+          "type": "object",
+          "additionalProperties": {
+            "type": [
+              "string",
+              "integer",
+              "boolean"
+            ]
+          }
+        }
+      }
     },
     "workspace": {
       "type": "object",

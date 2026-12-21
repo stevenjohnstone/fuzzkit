@@ -50,7 +50,7 @@ module RubyFuzzer
 
     def build!(ctx, skip_sync: false, dry_run: false, build_ruby: false)
       logs_dir = ctx.dig(:ws, :logs_dir)
-      ensure_docker_image!(fuzz_root: ctx[:fuzz_root], build_dir: ctx.dig(:ws, :build_dir), dry_run: dry_run, logs_dir: logs_dir, emit_cached: true) unless in_docker?
+      ensure_docker_image!(fuzz_root: ctx[:fuzz_root], build_dir: ctx.dig(:ws, :build_dir), ctx: ctx, dry_run: dry_run, logs_dir: logs_dir, emit_cached: true) unless in_docker?
 
       plan = sync_sources!(ctx, skip_sync: skip_sync, dry_run: dry_run, build_ruby: build_ruby)
 
@@ -301,7 +301,7 @@ module RubyFuzzer
     end
 
     def run_triage!(ctx, dry_run: false)
-      ensure_docker_image!(fuzz_root: ctx[:fuzz_root], build_dir: ctx.dig(:ws, :build_dir), dry_run: dry_run, logs_dir: ctx.dig(:ws, :logs_dir)) unless in_docker?
+      ensure_docker_image!(fuzz_root: ctx[:fuzz_root], build_dir: ctx.dig(:ws, :build_dir), ctx: ctx, dry_run: dry_run, logs_dir: ctx.dig(:ws, :logs_dir)) unless in_docker?
       ws = ctx[:ws]
       rep_opts = step_opts(ctx[:lifecycle], "report")
       env = {}
@@ -333,7 +333,7 @@ module RubyFuzzer
     end
 
     def run_coverage!(ctx, dry_run: false, coverage_flags: nil)
-      ensure_docker_image!(fuzz_root: ctx[:fuzz_root], build_dir: ctx.dig(:ws, :build_dir), dry_run: dry_run, logs_dir: ctx.dig(:ws, :logs_dir)) unless in_docker?
+      ensure_docker_image!(fuzz_root: ctx[:fuzz_root], build_dir: ctx.dig(:ws, :build_dir), ctx: ctx, dry_run: dry_run, logs_dir: ctx.dig(:ws, :logs_dir)) unless in_docker?
       ws = ctx[:ws]
       rep_opts = step_opts(ctx[:lifecycle], "report")
       flags = coverage_flags || rep_opts["coverage_flags"] || rep_opts["flags"]
@@ -435,7 +435,7 @@ module RubyFuzzer
 
     def run_standalone_coverage!(ctx, skip_sync: false, build_ruby: false, cache_dir: nil, dry_run: false)
       ws = ctx[:ws]
-      ensure_docker_image!(fuzz_root: ctx[:fuzz_root], build_dir: ws[:build_dir], dry_run: dry_run, logs_dir: ws[:logs_dir]) unless in_docker?
+      ensure_docker_image!(fuzz_root: ctx[:fuzz_root], build_dir: ws[:build_dir], ctx: ctx, dry_run: dry_run, logs_dir: ws[:logs_dir]) unless in_docker?
       unless skip_sync
         prism_sources = ctx[:plan].fetch("sources", {}).select { |_, s| s.is_a?(Hash) && s["kind"].to_s == "prism" }
         missing_src = prism_sources.any? do |sid, s|
@@ -474,7 +474,7 @@ module RubyFuzzer
 
     def run_retriage!(ctx, extra_args: [], skip_sync: false, skip_build: false, run_report: false, run_publish: false, build_ruby: false, cache_dir: nil, dry_run: false)
       ws = ctx[:ws]
-      ensure_docker_image!(fuzz_root: ctx[:fuzz_root], build_dir: ws[:build_dir], dry_run: dry_run, logs_dir: ws[:logs_dir]) unless in_docker?
+      ensure_docker_image!(fuzz_root: ctx[:fuzz_root], build_dir: ws[:build_dir], ctx: ctx, dry_run: dry_run, logs_dir: ws[:logs_dir]) unless in_docker?
       sync_sources!(ctx, skip_sync: skip_sync, dry_run: dry_run, build_ruby: build_ruby, cache_dir: cache_dir)
 
       fwd_args = Array(extra_args).dup
@@ -493,7 +493,7 @@ module RubyFuzzer
 
     def run_verify!(ctx, extra_args: [], skip_sync: false, build_ruby: false, cache_dir: nil, dry_run: false)
       ws = ctx[:ws]
-      ensure_docker_image!(fuzz_root: ctx[:fuzz_root], build_dir: ws[:build_dir], dry_run: dry_run, logs_dir: ws[:logs_dir]) unless in_docker?
+      ensure_docker_image!(fuzz_root: ctx[:fuzz_root], build_dir: ws[:build_dir], ctx: ctx, dry_run: dry_run, logs_dir: ws[:logs_dir]) unless in_docker?
       sync_sources!(ctx, skip_sync: skip_sync, dry_run: dry_run, build_ruby: build_ruby, cache_dir: cache_dir)
 
       triage_guest = guest_path_for(ws[:triage_dir], ctx, ws_key: "triage_dir")

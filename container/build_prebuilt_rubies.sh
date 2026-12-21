@@ -7,14 +7,26 @@ RUBY_SRC_REPO="${1:-/opt/ruby}"
 OUT_BASE="${2:-/opt/ruby-afl}"
 JOBS="$(nproc 2>/dev/null || echo 4)"
 WITH_EXT="stringio,strscan,date,coverage,json,cgi/escape"
+VARIANTS="${PREBUILT_VARIANTS:-nosan ubsan asan}"
 
-RUBY_HEAD="$(git -c safe.directory='*' -C "$RUBY_SRC_REPO" rev-parse HEAD)"
+if git -c safe.directory='*' -C "$RUBY_SRC_REPO" rev-parse HEAD >/dev/null 2>&1; then
+  RUBY_HEAD="$(git -c safe.directory='*' -C "$RUBY_SRC_REPO" rev-parse HEAD)"
+  IS_GIT=1
+else
+  RUBY_HEAD="no-git"
+  IS_GIT=0
+fi
 CLEAN_SRC="$OUT_BASE/src"
 
 echo "[prebuilt-ruby] Preparing clean CRuby source ($RUBY_HEAD) in $CLEAN_SRC ..."
 rm -rf "$OUT_BASE"
 mkdir -p "$CLEAN_SRC"
-git -c safe.directory='*' -C "$RUBY_SRC_REPO" archive HEAD | tar -x -C "$CLEAN_SRC"
+if [ "$IS_GIT" = "1" ]; then
+  git -c safe.directory='*' -C "$RUBY_SRC_REPO" archive HEAD | tar -x -C "$CLEAN_SRC"
+else
+  cp -a "$RUBY_SRC_REPO"/. "$CLEAN_SRC"/
+  make -C "$CLEAN_SRC" distclean >/dev/null 2>&1 || true
+fi
 [ -f "$CLEAN_SRC/gems/bundled_gems" ] && : > "$CLEAN_SRC/gems/bundled_gems"
 (cd "$CLEAN_SRC" && ([ -f configure ] || ./autogen.sh))
 
@@ -76,16 +88,28 @@ build_variant() {
   rm -f "$dir/miniruby"
 }
 
-build_variant "nosan" \
-  "-O2 -g -fno-omit-frame-pointer" \
-  ""
-
-build_variant "ubsan" \
-  "-O2 -g -fno-omit-frame-pointer -fsanitize=undefined -fno-sanitize=function,alignment -fno-sanitize-recover=undefined -DVM_CHECK_MODE=1" \
-  "-fsanitize=undefined -fno-sanitize=function,alignment -fno-sanitize-recover=undefined"
-
-build_variant "asan" \
-  "-O2 -g -fno-omit-frame-pointer -fsanitize=address -fsanitize=undefined -fno-sanitize=function,alignment -fno-sanitize-recover=undefined -DVM_CHECK_MODE=1" \
-  "-fsanitize=address -fsanitize=undefined -fno-sanitize=function,alignment -fno-sanitize-recover=undefined"
+for variant in $VARIANTS; do
+  case "$variant" in
+    nosan)
+      build_variant "nosan" \
+        "-O2 -g -fno-omit-frame-pointer" \
+        ""
+      ;;
+    ubsan)
+      build_variant "ubsan" \
+        "-O2 -g -fno-omit-frame-pointer -fsanitize=undefined -fno-sanitize=function,alignment -fno-sanitize-recover=undefined -DVM_CHECK_MODE=1" \
+        "-fsanitize=undefined -fno-sanitize=function,alignment -fno-sanitize-recover=undefined"
+      ;;
+    asan)
+      build_variant "asan" \
+        "-O2 -g -fno-omit-frame-pointer -fsanitize=address -fsanitize=undefined -fno-sanitize=function,alignment -fno-sanitize-recover=undefined -DVM_CHECK_MODE=1" \
+        "-fsanitize=address -fsanitize=undefined -fno-sanitize=function,alignment -fno-sanitize-recover=undefined"
+      ;;
+    *)
+      echo "[prebuilt-ruby] Unknown variant: $variant" >&2
+      exit 1
+      ;;
+  esac
+done
 
 echo "[prebuilt-ruby] Done: $(du -sh "$OUT_BASE"/* | tr '\n' ' ')"

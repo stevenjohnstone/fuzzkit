@@ -371,6 +371,7 @@ module RubyFuzzer
         "schema_version" => TOPOLOGY_SCHEMA_VERSION,
         "name" => ir.fetch("name").to_s,
         "workspace" => ir["workspace"].is_a?(Hash) ? deep_dup(ir["workspace"]) : nil,
+        "container" => ir["container"].is_a?(Hash) ? deep_dup(ir["container"]) : nil,
         "lifecycle" => ir["lifecycle"].is_a?(Hash) ? deep_dup(ir["lifecycle"]) : nil,
         "defaults" => {
           "max_input_size" => max_input_size,

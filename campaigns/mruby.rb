@@ -45,6 +45,7 @@ base_env = {
 }
 
 RubyFuzzer.campaign "mruby-exec" do
+  container containerfile: "container/Containerfile.cruby", image: "fuzzkit-cruby:latest"
   workspace "tmp/fuzz-mruby", build_dir: "tmp/fuzz-mruby/build"
   defaults max_input_size: max_input
   after_run { report }

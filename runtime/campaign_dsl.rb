@@ -323,6 +323,7 @@ module RubyFuzzer
 
         @defaults = nil
         @workspace = nil
+        @container = nil
         @coverage = nil
         @lifecycle = {}
         @sources = {}
@@ -391,6 +392,19 @@ module RubyFuzzer
         d["max_input_size"] = Integer(max_input_size) if max_input_size
         d["max_allocated_mb"] = Integer(max_allocated_mb) if max_allocated_mb
         @defaults = d unless d.empty?
+      end
+
+      def container(image: nil, containerfile: nil, context: nil, build_args: nil)
+        c = {}
+        c["image"] = image.to_s unless image.nil? || image.to_s.strip.empty?
+        c["containerfile"] = containerfile.to_s unless containerfile.nil? || containerfile.to_s.strip.empty?
+        c["context"] = context.to_s unless context.nil? || context.to_s.strip.empty?
+        if build_args.is_a?(Hash) && !build_args.empty?
+          c["build_args"] = CampaignDSL.normalize_value(build_args)
+        end
+        raise Error, "container requires at least one of image: or containerfile:" if c.empty?
+
+        @container = c
       end
 
       def source(id, kind:, **opts)
@@ -575,6 +589,7 @@ module RubyFuzzer
           "name" => @name
         }
         ir["workspace"] = @workspace if @workspace
+        ir["container"] = @container if @container
         ir["lifecycle"] = @lifecycle unless @lifecycle.empty?
         ir["defaults"] = @defaults if @defaults
         ir["sources"] = @sources

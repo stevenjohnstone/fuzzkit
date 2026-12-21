@@ -217,7 +217,12 @@ module RubyFuzzer
           end
           return 0
         when "docker-build"
-          RubyFuzzer::Campaign.ensure_docker_image!(fuzz_root: fuzz_root, build_dir: opts[:build_dir], force: opts[:force], dry_run: opts[:dry_run])
+          build_ctx = if instance && opts[:campaign].nil?
+                        RubyFuzzer::Campaign.resolve_context(ir: instance.ir, campaign_path: instance.source_path, cli: opts, fuzz_root: fuzz_root)
+                      elsif opts[:campaign]
+                        RubyFuzzer::Campaign.resolve_context(campaign_path: opts[:campaign], cli: opts, fuzz_root: fuzz_root)
+                      end
+          RubyFuzzer::Campaign.ensure_docker_image!(fuzz_root: fuzz_root, build_dir: opts[:build_dir], ctx: build_ctx, force: opts[:force], dry_run: opts[:dry_run])
           return 0
         when "ensure-afl-passes"
           RubyFuzzer::Campaign.ensure_afl_passes!(fuzz_root: fuzz_root, dry_run: opts[:dry_run])
@@ -435,17 +440,17 @@ module RubyFuzzer
             RubyFuzzer::Campaign.run_in_container!(ctx, ["ruby", "./triage/bisect.rb", "--triage-dir", triage_guest, *extra_args], interactive: true, include_caches: false, dry_run: opts[:dry_run])
             return 0
           end
-          RubyFuzzer::Campaign.ensure_docker_image!(fuzz_root: fuzz_root, dry_run: opts[:dry_run])
+          RubyFuzzer::Campaign.ensure_docker_image!(fuzz_root: fuzz_root, ctx: ctx, dry_run: opts[:dry_run])
           ir_host = RubyFuzzer::Campaign.write_container_ir!(ctx, dry_run: opts[:dry_run])
           camp_env = File.file?(ir_host) ? ir_host : ctx[:campaign_path]
           ok = system({ "CAMPAIGN" => camp_env, "TOPOLOGY" => camp_env }, RbConfig.ruby, File.join(fuzz_root, "triage", "bisect.rb"), "--triage-dir", ws[:triage_dir], *extra_args, chdir: fuzz_root)
           ok ? 0 : 1
         when "match"
-          RubyFuzzer::Campaign.ensure_docker_image!(fuzz_root: fuzz_root, dry_run: opts[:dry_run])
+          RubyFuzzer::Campaign.ensure_docker_image!(fuzz_root: fuzz_root, ctx: ctx, dry_run: opts[:dry_run])
           RubyFuzzer::Campaign.run_in_container!(ctx, ["ruby", "./triage/match.rb", "--triage-dir", RubyFuzzer::Campaign.guest_path_for(ws[:triage_dir], ctx, ws_key: "triage_dir"), *extra_args], interactive: true, dry_run: opts[:dry_run])
           0
         when "explain"
-          RubyFuzzer::Campaign.ensure_docker_image!(fuzz_root: fuzz_root, dry_run: opts[:dry_run])
+          RubyFuzzer::Campaign.ensure_docker_image!(fuzz_root: fuzz_root, ctx: ctx, dry_run: opts[:dry_run])
           RubyFuzzer::Campaign.build!(ctx, skip_sync: opts[:skip_sync], skip_build: opts[:skip_build], dry_run: opts[:dry_run]) unless opts[:skip_build]
           triage_guest = RubyFuzzer::Campaign.guest_path_for(ws[:triage_dir], ctx, ws_key: "triage_dir")
           RubyFuzzer::Campaign.run_in_container!(ctx, ["ruby", "./triage/explain.rb", "--triage-dir", triage_guest, *extra_args], interactive: true, dry_run: opts[:dry_run])
@@ -461,11 +466,11 @@ module RubyFuzzer
           ok = system({ "CAMPAIGN" => camp_env, "TOPOLOGY" => camp_env }, RbConfig.ruby, File.join(fuzz_root, "triage", "inspect.rb"), "--triage-dir", ws[:triage_dir], *extra_args, chdir: fuzz_root)
           ok ? 0 : 1
         when "accel"
-          RubyFuzzer::Campaign.ensure_docker_image!(fuzz_root: fuzz_root, dry_run: opts[:dry_run])
+          RubyFuzzer::Campaign.ensure_docker_image!(fuzz_root: fuzz_root, ctx: ctx, dry_run: opts[:dry_run])
           RubyFuzzer::Campaign.run_in_container!(ctx, ["./test/test_accel.sh", *extra_args], dry_run: opts[:dry_run])
           0
         when "shell"
-          RubyFuzzer::Campaign.ensure_docker_image!(fuzz_root: fuzz_root, dry_run: opts[:dry_run])
+          RubyFuzzer::Campaign.ensure_docker_image!(fuzz_root: fuzz_root, ctx: ctx, dry_run: opts[:dry_run])
           RubyFuzzer::Campaign.run_in_container!(ctx, ["/bin/bash", *extra_args], interactive: true, dry_run: opts[:dry_run])
           0
         when "clean"

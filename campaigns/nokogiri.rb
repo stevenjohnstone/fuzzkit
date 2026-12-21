@@ -18,7 +18,6 @@ fuzz_lib = File.expand_path("../lib", __dir__)
 $LOAD_PATH.unshift(fuzz_lib) unless $LOAD_PATH.include?(fuzz_lib)
 require "ruby_fuzzer"
 
-DEFAULT_RUBY_REF = "b43c5d7f6e19f52c918d2f6c554b38061cb005e8"
 NOKOGIRI_REPO = "https://github.com/sparklemotion/nokogiri.git"
 NOKOGIRI_REF = "c40984af6355a1fbb95b4a6825d2d347c99d06d1"
 
@@ -72,10 +71,11 @@ RubyFuzzer.campaign "nokogiri" do
   defaults max_input_size: max_input
   after_run { report }
 
-  ruby :cruby,
-       repo: non_empty_env.call("RUBY_REPO") || RubyFuzzer::CampaignDSL::RUBY_DEFAULT_REPO,
-       ref: non_empty_env.call("RUBY_REF") || (ruby_dir ? nil : DEFAULT_RUBY_REF),
-       dir: ruby_dir
+ruby_ref = non_empty_env.call("RUBY_REF")
+ruby :cruby,
+     repo: non_empty_env.call("RUBY_REPO"),
+     ref: ruby_ref,
+     dir: ruby_dir || (ruby_ref ? nil : "/opt/ruby")
 
   corpus_generator :corpus_nokogiri,
                    source: :cruby,
