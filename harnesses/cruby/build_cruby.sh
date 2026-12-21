@@ -450,6 +450,9 @@ else
     # with clean host flags, then inject PCGUARD + UBSan into optflags when
     # compiling cross objects for libruby-static.a, encs, and exts.
     CROSS_XCFLAGS="-fpass-plugin=$AFL_PATH_DIR/SanitizerCoveragePCGUARD.so $SAN_FLAGS -fno-sanitize-link-runtime"
+    if [ "${#LIB_EXTRA_CFLAGS[@]}" -gt 0 ]; then
+      CROSS_XCFLAGS="$CROSS_XCFLAGS ${LIB_EXTRA_CFLAGS[*]}"
+    fi
     "${CROSS_TRIPLE}-ar" rcs "$CRUBY_BUILD_ROOT/libafl_rt_cross.a" "$CROSS_RT_OBJ"
     run_cruby_make DUMP_AST_TARGET=build-tool/dump_ast build-tool/dump_ast
     run_cruby_make DUMP_AST_TARGET=build-tool/dump_ast DUMP_AST=./build-tool/dump_ast optflags="$OPT_FLAG -fno-omit-frame-pointer $CROSS_XCFLAGS" LIBS="-L$CRUBY_BUILD_ROOT -lafl_rt_cross -lubsan -latomic -lm -lpthread -ldl" libruby-static.a encs exts || \
