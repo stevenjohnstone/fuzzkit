@@ -1007,13 +1007,16 @@ run_single_input:;
     (void)setitimer(ITIMER_VIRTUAL, &it, NULL);
 
     /* Wall-clock backstop for syscall-blocked inputs (e.g. Ractor.receive, Queue#pop).
-     * Keep default_wall_ms above timeout_ms so when FUZZ_CRUBY_TIMEOUT_MS is set
-     * above AFL++'s -t (with AFL_IGNORE_TIMEOUTS=1), AFL++ always kills slow inputs
-     * first rather than ITIMER_REAL exiting 0 early and polluting the queue.
-     * Override with FUZZ_CRUBY_WALL_TIMEOUT_MS=0 during triage/verification so SIGALRM
-     * does not _exit(0) while ASan/UBSan/CRuby is symbolizing a crash backtrace. */
-    long default_wall_ms = timeout_ms + 250;
-    if (default_wall_ms < 150) default_wall_ms = 150;
+     * Enabled by default only under AFL++ (__AFL_SHM_ID set, where rb_vm_bugreport is
+     * short-circuited and SIGABRT uses SIG_DFL). In standalone / self_pass / triage
+     * replays without __AFL_SHM_ID, default to 0 so SIGALRM never fires _exit(0) while
+     * ASan/UBSan/CRuby is symbolizing a crash backtrace (callers use external `timeout`).
+     * Always overridable via FUZZ_CRUBY_WALL_TIMEOUT_MS. */
+    long default_wall_ms = 0;
+    if (getenv("__AFL_SHM_ID") != NULL) {
+      default_wall_ms = timeout_ms + 250;
+      if (default_wall_ms < 150) default_wall_ms = 150;
+    }
     long wall_ms = env_long("FUZZ_CRUBY_WALL_TIMEOUT_MS", default_wall_ms);
     if (wall_ms > 0) {
       struct itimerval wall_it;
