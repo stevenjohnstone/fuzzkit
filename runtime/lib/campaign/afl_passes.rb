@@ -11,11 +11,14 @@ module RubyFuzzer
       required = %w[
         SanitizerCoverageLTO.so
         SanitizerCoveragePCGUARD.so
-        afl-compiler-rt-armhf.o
-        aflpp_driver-armhf.o
-        afl-compiler-rt-ppc.o
-        aflpp_driver-ppc.o
-      ].map { |name| File.join(afl_dir, name) }
+      ]
+      if File.directory?("/usr/arm-linux-gnueabihf/include")
+        required.concat(%w[afl-compiler-rt-armhf.o aflpp_driver-armhf.o])
+      end
+      if File.directory?("/usr/powerpc-linux-gnu/include")
+        required.concat(%w[afl-compiler-rt-ppc.o aflpp_driver-ppc.o])
+      end
+      required = required.map { |name| File.join(afl_dir, name) }
       return false unless File.file?(stamp) && required.all? { |p| File.file?(p) && !File.symlink?(p) }
 
       stamp_mtime = File.mtime(stamp)
@@ -71,12 +74,15 @@ module RubyFuzzer
         FileUtils.cp(File.join(afl_src, so), dest)
       end
 
-      cross_objs = [
-        ["clang", "--target=arm-linux-gnueabihf", "-O2", "-fPIC", "-Wno-unused-result", "-Wno-pointer-sign", "-Wno-tautological-constant-out-of-range-compare", "-I/AFLplusplus/include", "-c", File.join(afl_src, "instrumentation/afl-compiler-rt.o.c"), "-o", File.join(afl_dir, "afl-compiler-rt-armhf.o")],
-        ["clang", "--target=arm-linux-gnueabihf", "-O2", "-fPIC", "-I/AFLplusplus/include", "-c", File.join(afl_src, "utils/aflpp_driver/aflpp_driver.c"), "-o", File.join(afl_dir, "aflpp_driver-armhf.o")],
-        ["clang", "--target=powerpc-linux-gnu", "-isystem", "/usr/powerpc-linux-gnu/include", "-msecure-plt", "-O2", "-fPIC", "-Wno-unused-result", "-Wno-pointer-sign", "-Wno-tautological-constant-out-of-range-compare", "-I/AFLplusplus/include", "-c", File.join(afl_src, "instrumentation/afl-compiler-rt.o.c"), "-o", File.join(afl_dir, "afl-compiler-rt-ppc.o")],
-        ["clang", "--target=powerpc-linux-gnu", "-isystem", "/usr/powerpc-linux-gnu/include", "-msecure-plt", "-O2", "-fPIC", "-I/AFLplusplus/include", "-c", File.join(afl_src, "utils/aflpp_driver/aflpp_driver.c"), "-o", File.join(afl_dir, "aflpp_driver-ppc.o")]
-      ]
+      cross_objs = []
+      if File.directory?("/usr/arm-linux-gnueabihf/include")
+        cross_objs << ["clang", "--target=arm-linux-gnueabihf", "-O2", "-fPIC", "-Wno-unused-result", "-Wno-pointer-sign", "-Wno-tautological-constant-out-of-range-compare", "-I/AFLplusplus/include", "-c", File.join(afl_src, "instrumentation/afl-compiler-rt.o.c"), "-o", File.join(afl_dir, "afl-compiler-rt-armhf.o")]
+        cross_objs << ["clang", "--target=arm-linux-gnueabihf", "-O2", "-fPIC", "-I/AFLplusplus/include", "-c", File.join(afl_src, "utils/aflpp_driver/aflpp_driver.c"), "-o", File.join(afl_dir, "aflpp_driver-armhf.o")]
+      end
+      if File.directory?("/usr/powerpc-linux-gnu/include")
+        cross_objs << ["clang", "--target=powerpc-linux-gnu", "-isystem", "/usr/powerpc-linux-gnu/include", "-msecure-plt", "-O2", "-fPIC", "-Wno-unused-result", "-Wno-pointer-sign", "-Wno-tautological-constant-out-of-range-compare", "-I/AFLplusplus/include", "-c", File.join(afl_src, "instrumentation/afl-compiler-rt.o.c"), "-o", File.join(afl_dir, "afl-compiler-rt-ppc.o")]
+        cross_objs << ["clang", "--target=powerpc-linux-gnu", "-isystem", "/usr/powerpc-linux-gnu/include", "-msecure-plt", "-O2", "-fPIC", "-I/AFLplusplus/include", "-c", File.join(afl_src, "utils/aflpp_driver/aflpp_driver.c"), "-o", File.join(afl_dir, "aflpp_driver-ppc.o")]
+      end
       cross_objs.each { |cmd| Topology.run_cmd(*cmd) }
 
       FileUtils.rm_rf(afl_src)
