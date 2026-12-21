@@ -44,17 +44,6 @@ export fn zruby_fuzz_init() callconv(.c) c_int {
     if (std.c.getenv("ZRUBY_STDLIB_DIR")) |p| {
         vm.pushIncludePath(std.mem.span(p)) catch {};
     }
-    // Seed Ruby's default PRNG (MT19937) deterministically before __AFL_INIT()
-    // so forked children executing `rand` stay 100% stable across runs.
-    {
-        const scope = vm.newScope();
-        defer scope.release();
-        if (vm.compileMainString(std.heap.c_allocator, "srand(1)", .{})) |seed_iseq| {
-            const held = scope.holdRef(seed_iseq);
-            _ = vm.rescueISeq(held.get(), captureSilent, Value.qnil) catch {};
-        } else |_| {}
-        vm.runtime().ec().errinfo = Value.qnil;
-    }
     g_vm = vm;
     return 0;
 }
@@ -65,6 +54,17 @@ export fn zruby_fuzz_before_fork() callconv(.c) void {
 
 export fn zruby_fuzz_after_fork() callconv(.c) void {
     if (build_options.gc_backend == .mmtk) @import("gc/mmtk_ffi.zig").afterFork();
+    // Seed Ruby's default PRNG (MT19937) *after* __AFL_INIT() fork so Ruby's
+    // post-fork PRNG re-seeding does not randomize `rand` across child runs.
+    if (g_vm) |vm| {
+        const scope = vm.newScope();
+        defer scope.release();
+        if (vm.compileMainString(std.heap.c_allocator, "srand(1)", .{})) |seed_iseq| {
+            const held = scope.holdRef(seed_iseq);
+            _ = vm.rescueISeq(held.get(), captureSilent, Value.qnil) catch {};
+        } else |_| {}
+        vm.runtime().ec().errinfo = Value.qnil;
+    }
 }
 
 fn isExpectedError(err: anyerror) bool {

@@ -133,3 +133,10 @@ In deferred-forkserver mode (`__AFL_INIT()`), each `fuzz.cruby.*` parent initial
 - **Why throughput stays degraded even after memory pressure ends:** Because the parent never faults those pages back in, its page table entries remain pointing to swap indefinitely. Every subsequent `fork()` inherits those swapped-out PTEs, so **every single child execution** incurs major page faults reading the swapped-out CRuby heap/stdlib pages from disk/swap—causing a sharp, permanent drop in `execs/s` and elevated `wa%`/`sy%` CPU.
 - **How we detect it:** [`runtime/sys_sampler.rb`](../runtime/sys_sampler.rb) continuously records container RAM/swap and **`max_parent_swap_kb`** (peak `VmSwap` across all `fuzz.*` forkserver parents) to `<workspace>/report/sys_metrics.jsonl`, rendered in both the live fleet monitor and static report ([`report/lib/sys_metrics_view.rb`](../report/lib/sys_metrics_view.rb)).
 - **Mitigation:** Keep container RAM headroom sufficient (and per-child `FUZZ_CRUBY_MAX_ALLOC_MB` / `RLIMIT_AS` bounded) so `Max Parent VmSwap` stays at `0 KiB`. If a memory spike ever pushes `Max Parent VmSwap` above zero, restarting the affected workers (or campaign) re-establishes clean RAM-resident forkserver parents.
+
+### Post-Fork PRNG Re-Seeding (`srand` Before `__AFL_INIT()` Is Silent)
+
+Ruby VMs (CRuby, ZRuby, etc.) deliberately detect PID changes after `fork()` and re-seed `Random::DEFAULT` / `MT19937` from wall-clock time / PID / OS entropy so forked child processes do not share a random stream.
+
+- **What goes wrong:** Seeding the VM's PRNG once during harness initialization *before* `__AFL_INIT()` (e.g. `srand(1)` in `*_fuzz_init()`) silently stops working in forked children — every `rand` call in the corpus re-seeds per child, tripping AFL++ calibration instability (`stability_check.rb` flags inputs containing `rand` as noisy even when `getrandom()` is stubbed).
+- **Mitigation:** Always run deterministic PRNG seeding **after** `__AFL_INIT()` in the forked child (e.g. `zruby_fuzz_after_fork()` in [`harnesses/zruby/zruby_fuzz.zig`](../harnesses/zruby/zruby_fuzz.zig), or per-child init in CRuby's `cruby_exec.c`), not in the pre-fork parent.
