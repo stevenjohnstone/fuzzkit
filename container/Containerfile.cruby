@@ -36,7 +36,7 @@ RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
 # RUBY_GIT_REF=... / PRISM_GIT_REF=...). Syncing mainline Prism into CRuby
 # ensures `ruby --parser=prism` and `ruby -rprism` in the container match the
 # upstream Prism target under test.
-ARG RUBY_GIT_REF=b43c5d7f6e19f52c918d2f6c554b38061cb005e8
+ARG RUBY_GIT_REF=397e482ef6edfa911d40ef2ac9ddd9f35326df90
 ARG PRISM_GIT_REF=c8bed4a27b52443d62ff79371280104f35a97ee5
 ENV RUBY_ORACLE_DIR=/opt/ruby
 COPY container/sync_prism_into_ruby.rb /tmp/sync_prism_into_ruby.rb
