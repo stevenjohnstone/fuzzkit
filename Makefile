@@ -105,9 +105,17 @@ _FUZZ_RT := $(strip $(or $(filter-out auto,$(FUZZ_CONTAINER_RUNTIME)),$(filter-o
 ifeq ($(_FUZZ_RT),)
 _FUZZ_RT := $(shell command -v container >/dev/null 2>&1 && echo container || echo docker)
 endif
+ifeq ($(_FUZZ_RT),container)
+_RT_CPUS := $(or $(strip $(FUZZ_CONTAINER_CPUS)),$(shell n=$$(sysctl -n hw.ncpu 2>/dev/null || echo 8); [ "$$n" -gt 16 ] && echo 16 || echo "$$n"))
+_RT_MEM := $(or $(strip $(FUZZ_CONTAINER_MEMORY)),16G)
+_RT_RUN_FLAGS := --progress none -c $(_RT_CPUS) -m $(_RT_MEM) -e FUZZ_IN_CONTAINER=1
+else
+_RT_RUN_FLAGS := $(strip $(if $(strip $(FUZZ_CONTAINER_CPUS)),--cpus $(strip $(FUZZ_CONTAINER_CPUS)),) $(if $(strip $(FUZZ_CONTAINER_MEMORY)),--memory $(strip $(FUZZ_CONTAINER_MEMORY)),))
+endif
+_RT_IMAGE_ID_CMD = FUZZ_CONTAINER_RUNTIME="$(_FUZZ_RT)" ruby -r./runtime/campaign -e 'print RubyFuzzer::Campaign::ContainerRuntime.image_id(ARGV[0]).to_s' $(FUZZ_DOCKER_IMAGE) 2>/dev/null || true
 FUZZ_DOCKER_STAMP := ./build/.fuzz.docker.$(_FUZZ_RT).stamp
 FUZZ_AFL_STAMP := ./build/.fuzz.afl.stamp
-IN_DOCKER := $(or $(wildcard /.dockerenv),$(wildcard /run/.containerenv))
+IN_DOCKER := $(or $(wildcard /.dockerenv),$(wildcard /run/.containerenv),$(filter 1,$(FUZZ_IN_CONTAINER)))
 
 ifneq ($(FUZZ_DAEMON),)
 FUZZ_RUN_DOCKER_FLAGS := -d --name $(FUZZ_CONTAINER_NAME) -e FUZZ_DAEMON=1
@@ -162,7 +170,7 @@ targets-sync topology-sync:
 ruby-sync:
 ifeq ($(IN_DOCKER),)
 	$(Q) $(MAKE) docker-build
-	$(Q) docker run --rm $(FUZZ_TMPFS_FLAGS) $(TARGETS_DOCKER_ENV) $(_DOCKER_EXTRA_MOUNTS) -v $(CURDIR):/ruby-fuzzer $(FUZZ_DOCKER_IMAGE) ruby ./bin/topology.rb sync-ruby --topology "$(TOPOLOGY)" $(TARGETS_ARGS)
+	$(Q) $(_FUZZ_RT) run --rm $(_RT_RUN_FLAGS) $(FUZZ_TMPFS_FLAGS) $(TARGETS_DOCKER_ENV) $(_DOCKER_EXTRA_MOUNTS) -v $(CURDIR):/ruby-fuzzer $(FUZZ_DOCKER_IMAGE) ruby ./bin/topology.rb sync-ruby --topology "$(TOPOLOGY)" $(TARGETS_ARGS)
 else
 	$(Q) $(TARGETS_ENV) ruby ./bin/topology.rb sync-ruby --topology "$(TOPOLOGY)" $(TARGETS_ARGS)
 endif
@@ -199,7 +207,7 @@ _build-all: $(FUZZ_AFL_STAMP)
 build:
 ifeq ($(IN_DOCKER),)
 	$(Q) $(MAKE) docker-build targets-sync
-	$(Q) docker run --rm $(FUZZ_TMPFS_FLAGS) $(FUZZ_CCACHE_FLAGS) $(TARGETS_DOCKER_ENV) $(_DOCKER_EXTRA_MOUNTS) $(_LIMITS_DOCKER_ENV) $(_JOBS_DOCKER_ENV) -e FUZZ_FLAGS="$(FUZZ_FLAGS)" -e FUZZ_IMAGE_ID="$$(docker image inspect -f '{{.Id}}' $(FUZZ_DOCKER_IMAGE) 2>/dev/null || true)" -v $(CURDIR):/ruby-fuzzer $(FUZZ_DOCKER_IMAGE) make _build-all
+	$(Q) $(_FUZZ_RT) run --rm $(_RT_RUN_FLAGS) $(FUZZ_TMPFS_FLAGS) $(FUZZ_CCACHE_FLAGS) $(TARGETS_DOCKER_ENV) $(_DOCKER_EXTRA_MOUNTS) $(_LIMITS_DOCKER_ENV) $(_JOBS_DOCKER_ENV) -e FUZZ_FLAGS="$(FUZZ_FLAGS)" -e FUZZ_IMAGE_ID="$$($(_RT_IMAGE_ID_CMD))" -v $(CURDIR):/ruby-fuzzer $(FUZZ_DOCKER_IMAGE) make _build-all
 else
 	$(Q) $(MAKE) targets-sync
 	$(Q) $(MAKE) _build-all
@@ -210,7 +218,7 @@ ifeq ($(IN_DOCKER),)
 	$(Q) $(MAKE) build
 	$(ECHO) "starting AFL++ run"
 	$(Q) $(MAKEDIRS) $(FUZZ_AFL_DIR) $(FUZZ_BIN_DIR)
-	$(Q) docker run $(FUZZ_RUN_DOCKER_FLAGS) --init --rm $(FUZZ_TMPFS_FLAGS) $(TARGETS_DOCKER_ENV) $(_DOCKER_EXTRA_MOUNTS) $(_LIMITS_DOCKER_ENV) -e FUZZ_DIFF_BACKTRACE -e FUZZ_IMAGE_ID="$$(docker image inspect -f '{{.Id}}' $(FUZZ_DOCKER_IMAGE) 2>/dev/null || true)" -v $(CURDIR):/ruby-fuzzer $(FUZZ_DOCKER_IMAGE) /bin/bash -c "exec ./runtime/run.sh"
+	$(Q) $(_FUZZ_RT) run $(FUZZ_RUN_DOCKER_FLAGS) --init --rm $(_RT_RUN_FLAGS) $(FUZZ_TMPFS_FLAGS) $(TARGETS_DOCKER_ENV) $(_DOCKER_EXTRA_MOUNTS) $(_LIMITS_DOCKER_ENV) -e FUZZ_DIFF_BACKTRACE -e FUZZ_IMAGE_ID="$$($(_RT_IMAGE_ID_CMD))" -v $(CURDIR):/ruby-fuzzer $(FUZZ_DOCKER_IMAGE) /bin/bash -c "exec ./runtime/run.sh"
 ifneq ($(FUZZ_DAEMON),)
 	$(ECHO) "Fuzzer daemon started in container '$(FUZZ_CONTAINER_NAME)'."
 	$(ECHO) "Attach to tmux with: make attach"
@@ -228,39 +236,39 @@ daemon:
 	$(Q) $(MAKE) run FUZZ_DAEMON=1
 
 attach:
-	$(Q) docker exec -it $(FUZZ_CONTAINER_NAME) tmux -2 attach-session -t fuzzer
+	$(Q) $(_FUZZ_RT) exec -it $(FUZZ_CONTAINER_NAME) tmux -2 attach-session -t fuzzer
 
 stop:
-	$(Q) docker stop $(FUZZ_CONTAINER_NAME)
+	$(Q) $(_FUZZ_RT) stop $(FUZZ_CONTAINER_NAME)
 
 debug: docker-build
 	$(ECHO) "entering debug shell"
 	$(Q) $(MAKEDIRS) $(FUZZ_DIR)
-	$(Q) docker run -it --rm $(FUZZ_TMPFS_FLAGS) $(TARGETS_DOCKER_ENV) $(_DOCKER_EXTRA_MOUNTS) -e HISTFILE=$(if $(filter /%,$(_WS_DIR_REL)),/external/ws_dir,/ruby-fuzzer/$(_WS_DIR_REL))/.bash_history -v $(CURDIR):/ruby-fuzzer $(FUZZ_DOCKER_IMAGE)
+	$(Q) $(_FUZZ_RT) run -it --rm $(_RT_RUN_FLAGS) $(FUZZ_TMPFS_FLAGS) $(TARGETS_DOCKER_ENV) $(_DOCKER_EXTRA_MOUNTS) -e HISTFILE=$(if $(filter /%,$(_WS_DIR_REL)),/external/ws_dir,/ruby-fuzzer/$(_WS_DIR_REL))/.bash_history -v $(CURDIR):/ruby-fuzzer $(FUZZ_DOCKER_IMAGE)
 
 define FUZZ_RUN_TRIAGE
 ( \
 	if [ -t 1 ]; then DOCKER_ARGS="-it"; fi; \
-	docker run $${DOCKER_ARGS} --init --rm $(FUZZ_TMPFS_FLAGS) $(TARGETS_DOCKER_ENV) $(_DOCKER_EXTRA_MOUNTS) -e TRIAGE_MINIMIZE -e TRIAGE_RECOUNT -e TRIAGE_THREADS -e TRIAGE_COVERAGE_BIN -e TRIAGE_COVERAGE_IDS -e TRIAGE_DIFF_COVERAGE_BIN -e TRIAGE_DIFF_COVERAGE_IDS -e TRIAGE_CORPUS_DIR -e TRIAGE_LIVE_SCRIPTS -e FUZZ_HARNESS_DIR $(_LIMITS_DOCKER_ENV) -e FUZZ_IMAGE_ID="$$(docker image inspect -f '{{.Id}}' $(FUZZ_DOCKER_IMAGE) 2>/dev/null || true)" -e HISTFILE=/ruby-fuzzer/$(_WS_DIR_REL)/.bash_history -v $(CURDIR):/ruby-fuzzer $(FUZZ_DOCKER_IMAGE) /bin/bash -c 'if [ "$${TRIAGE_LIVE_SCRIPTS:-0}" != "1" ] && [ -f "./$(_WS_DIR_REL)/snapshot/triage/triage.rb" ]; then exec ruby ./$(_WS_DIR_REL)/snapshot/triage/triage.rb; else exec ruby ./triage/triage.rb; fi' \
+	$(_FUZZ_RT) run $${DOCKER_ARGS} --init --rm $(_RT_RUN_FLAGS) $(FUZZ_TMPFS_FLAGS) $(TARGETS_DOCKER_ENV) $(_DOCKER_EXTRA_MOUNTS) -e TRIAGE_MINIMIZE -e TRIAGE_RECOUNT -e TRIAGE_THREADS -e TRIAGE_COVERAGE_BIN -e TRIAGE_COVERAGE_IDS -e TRIAGE_DIFF_COVERAGE_BIN -e TRIAGE_DIFF_COVERAGE_IDS -e TRIAGE_CORPUS_DIR -e TRIAGE_LIVE_SCRIPTS -e FUZZ_HARNESS_DIR $(_LIMITS_DOCKER_ENV) -e FUZZ_IMAGE_ID="$$($(_RT_IMAGE_ID_CMD))" -e HISTFILE=/ruby-fuzzer/$(_WS_DIR_REL)/.bash_history -v $(CURDIR):/ruby-fuzzer $(FUZZ_DOCKER_IMAGE) /bin/bash -c 'if [ "$${TRIAGE_LIVE_SCRIPTS:-0}" != "1" ] && [ -f "./$(_WS_DIR_REL)/snapshot/triage/triage.rb" ]; then exec ruby ./$(_WS_DIR_REL)/snapshot/triage/triage.rb; else exec ruby ./triage/triage.rb; fi' \
 )
 endef
 
 retriage: docker-build targets-sync
 	@if [ -t 1 ]; then DOCKER_ARGS="-it"; fi; \
-	docker run $${DOCKER_ARGS} --init --rm $(FUZZ_TMPFS_FLAGS) $(TARGETS_DOCKER_ENV) $(_DOCKER_EXTRA_MOUNTS) -e TRIAGE_DIR -e CLUSTER -e CLUSTERS_FILE -e BUCKET -e REASON -e VERIFY_TIMEOUT -e VERIFY_UNREPRODUCIBLE -e VERIFY_REBUILD -e VERIFY_VERBOSE -e VERIFY_QUIET -e TRIAGE_MINIMIZE -e TRIAGE_THREADS -e TRIAGE_COVERAGE_BIN -e TRIAGE_COVERAGE_IDS -e TRIAGE_DIFF_COVERAGE_BIN -e TRIAGE_DIFF_COVERAGE_IDS -e TRIAGE_CORPUS_DIR -e RETRIAGE_BUILD -e RETRIAGE_DRY_RUN -e FUZZ_FLAGS="$(FUZZ_FLAGS)" $(_LIMITS_DOCKER_ENV) -e FUZZ_IMAGE_ID="$$(docker image inspect -f '{{.Id}}' $(FUZZ_DOCKER_IMAGE) 2>/dev/null || true)" -e HISTFILE=/ruby-fuzzer/$(_WS_DIR_REL)/.bash_history -v $(CURDIR):/ruby-fuzzer $(FUZZ_DOCKER_IMAGE) ruby ./triage/retriage.rb $(RETRIAGE_ARGS)
+	$(_FUZZ_RT) run $${DOCKER_ARGS} --init --rm $(_RT_RUN_FLAGS) $(FUZZ_TMPFS_FLAGS) $(TARGETS_DOCKER_ENV) $(_DOCKER_EXTRA_MOUNTS) -e TRIAGE_DIR -e CLUSTER -e CLUSTERS_FILE -e BUCKET -e REASON -e VERIFY_TIMEOUT -e VERIFY_UNREPRODUCIBLE -e VERIFY_REBUILD -e VERIFY_VERBOSE -e VERIFY_QUIET -e TRIAGE_MINIMIZE -e TRIAGE_THREADS -e TRIAGE_COVERAGE_BIN -e TRIAGE_COVERAGE_IDS -e TRIAGE_DIFF_COVERAGE_BIN -e TRIAGE_DIFF_COVERAGE_IDS -e TRIAGE_CORPUS_DIR -e RETRIAGE_BUILD -e RETRIAGE_DRY_RUN -e FUZZ_FLAGS="$(FUZZ_FLAGS)" $(_LIMITS_DOCKER_ENV) -e FUZZ_IMAGE_ID="$$($(_RT_IMAGE_ID_CMD))" -e HISTFILE=/ruby-fuzzer/$(_WS_DIR_REL)/.bash_history -v $(CURDIR):/ruby-fuzzer $(FUZZ_DOCKER_IMAGE) ruby ./triage/retriage.rb $(RETRIAGE_ARGS)
 
 FUZZ_VERIFY_ENV_FLAGS := -e TRIAGE_DIR -e CLUSTER -e CLUSTERS_FILE -e BY_CLUSTER -e BUCKET -e REASON -e VERIFY_TIMEOUT -e VERIFY_MAX_FAILURES -e VERIFY_EXTRACT_SURVIVORS -e VERIFY_INPUT_MIN_ONLY -e VERIFY_SKIP_MIN -e VERIFY_UNREPRODUCIBLE -e VERIFY_REBUILD -e VERIFY_SYMBOLIZE -e VERIFY_FAIL_FAST -e VERIFY_INVERT -e VERIFY_BISECT -e VERIFY_VERBOSE -e VERIFY_QUIET $(_LIMITS_DOCKER_ENV)
 
 verify: docker-build targets-sync
 	@if [ -t 1 ]; then DOCKER_ARGS="-it"; fi; \
-	docker run $${DOCKER_ARGS} --init --rm $(FUZZ_TMPFS_FLAGS) $(FUZZ_VERIFY_ENV_FLAGS) $(TARGETS_DOCKER_ENV) $(_DOCKER_EXTRA_MOUNTS) -v $(CURDIR):/ruby-fuzzer $(FUZZ_DOCKER_IMAGE) ruby ./triage/verify.rb $(VERIFY_ARGS)
+	$(_FUZZ_RT) run $${DOCKER_ARGS} --init --rm $(_RT_RUN_FLAGS) $(FUZZ_TMPFS_FLAGS) $(FUZZ_VERIFY_ENV_FLAGS) $(TARGETS_DOCKER_ENV) $(_DOCKER_EXTRA_MOUNTS) -v $(CURDIR):/ruby-fuzzer $(FUZZ_DOCKER_IMAGE) ruby ./triage/verify.rb $(VERIFY_ARGS)
 
 bisect: docker-build
 	$(Q) FUZZ_DOCKER_IMAGE="$(FUZZ_DOCKER_IMAGE)" FUZZ_TMPFS_FLAGS="$(FUZZ_TMPFS_FLAGS)" $(_LIMITS_ENV) $(TARGETS_ENV) ruby ./triage/bisect.rb $(BISECT_ARGS)
 
 match: docker-build
 	@if [ -t 0 ] && [ -t 1 ]; then DOCKER_ARGS="-it"; else DOCKER_ARGS="-i"; fi; \
-	docker run $${DOCKER_ARGS} --init --rm $(FUZZ_TMPFS_FLAGS) $(TARGETS_DOCKER_ENV) $(_DOCKER_EXTRA_MOUNTS) -e TRIAGE_DIR -e CLUSTER -e CLUSTERS_FILE -e TRIAGE_COVERAGE_BIN -e TRIAGE_COVERAGE_IDS -e TRIAGE_DIFF_COVERAGE_BIN -e TRIAGE_DIFF_COVERAGE_IDS $(_LIMITS_DOCKER_ENV) -v $(CURDIR):/ruby-fuzzer $(FUZZ_DOCKER_IMAGE) ruby ./triage/match.rb $(MATCH_ARGS)
+	$(_FUZZ_RT) run $${DOCKER_ARGS} --init --rm $(_RT_RUN_FLAGS) $(FUZZ_TMPFS_FLAGS) $(TARGETS_DOCKER_ENV) $(_DOCKER_EXTRA_MOUNTS) -e TRIAGE_DIR -e CLUSTER -e CLUSTERS_FILE -e TRIAGE_COVERAGE_BIN -e TRIAGE_COVERAGE_IDS -e TRIAGE_DIFF_COVERAGE_BIN -e TRIAGE_DIFF_COVERAGE_IDS $(_LIMITS_DOCKER_ENV) -v $(CURDIR):/ruby-fuzzer $(FUZZ_DOCKER_IMAGE) ruby ./triage/match.rb $(MATCH_ARGS)
 
 explain: build
 	$(Q) FUZZ_DOCKER_IMAGE="$(FUZZ_DOCKER_IMAGE)" TRIAGE_DIR="$(or $(TRIAGE_DIR),$(_WS_TRIAGE_REL))" CLUSTER="$(CLUSTER)" BUCKET="$(BUCKET)" CLUSTERS_FILE="$(CLUSTERS_FILE)" EXPLAIN_BIN="$(FUZZ_BUILD_DIR)/fuzz.explain" EXPLAIN_B_BIN="$(FUZZ_BUILD_DIR)/fuzz.explain.b" FUZZ_TMPFS_FLAGS="$(FUZZ_TMPFS_FLAGS)" $(TARGETS_ENV) ruby ./triage/explain.rb $(EXPLAIN_ARGS)
@@ -277,14 +285,14 @@ define FUZZ_RUN_COVERAGE
 	trap 'rc=$$?; rm -f "$$LIVE_SEEDS_TAR"; exit $$rc' EXIT; \
 	trap 'exit 130' INT; \
 	trap 'exit 143' TERM; \
-	if [ -n "$$(docker ps -q -f name="^/$(FUZZ_CONTAINER_NAME)$$" 2>/dev/null)" ]; then \
+	if FUZZ_CONTAINER_RUNTIME="$(_FUZZ_RT)" ruby -r./runtime/campaign -e 'exit(RubyFuzzer::Campaign::ContainerRuntime.container_running?(ARGV[0]) ? 0 : 1)' "$(FUZZ_CONTAINER_NAME)" 2>/dev/null; then \
 		mkdir -p $(FUZZ_DIR); \
 		[ -n "$$COV_LIVE" ] || COV_LIVE=1; \
 		eval "$$($(TARGETS_ENV) FUZZ_DIR="$(if $(_FUZZ_DIR_OVR),$(FUZZ_DIR),)" FUZZ_CONTAINER_NAME="$(FUZZ_CONTAINER_NAME)" ruby -r./runtime/campaign -e 'puts RubyFuzzer::Campaign.capture_live_seeds_shell_env' 2>/dev/null || true)"; \
 	else \
 		[ -n "$$COV_FINAL" ] || COV_FINAL=1; \
 	fi; \
-	docker run --rm $(FUZZ_TMPFS_FLAGS) $(FUZZ_CCACHE_FLAGS) $(TARGETS_DOCKER_ENV) $(_DOCKER_EXTRA_MOUNTS) $(_JOBS_DOCKER_ENV) -e FUZZ_CCACHE="$(FUZZ_CCACHE)" -e FUZZ_FLAGS="$(FUZZ_FLAGS)" -e FUZZ_COVERAGE_NO_CACHE -e FUZZ_COVERAGE_CACHE_DIR -e FUZZ_COVERAGE_LIVE="$$COV_LIVE" -e FUZZ_COVERAGE_FINAL="$$COV_FINAL" -e FUZZ_IMAGE_ID="$$(docker image inspect -f '{{.Id}}' $(FUZZ_DOCKER_IMAGE) 2>/dev/null || true)" -e FUZZ_LIVE_SEEDS_TAR="$$GUEST_LIVE_SEEDS_TAR" -v $(CURDIR):/ruby-fuzzer $(FUZZ_DOCKER_IMAGE) ./report/coverage.sh \
+	$(_FUZZ_RT) run --rm $(_RT_RUN_FLAGS) $(FUZZ_TMPFS_FLAGS) $(FUZZ_CCACHE_FLAGS) $(TARGETS_DOCKER_ENV) $(_DOCKER_EXTRA_MOUNTS) $(_JOBS_DOCKER_ENV) -e FUZZ_CCACHE="$(FUZZ_CCACHE)" -e FUZZ_FLAGS="$(FUZZ_FLAGS)" -e FUZZ_COVERAGE_NO_CACHE -e FUZZ_COVERAGE_CACHE_DIR -e FUZZ_COVERAGE_LIVE="$$COV_LIVE" -e FUZZ_COVERAGE_FINAL="$$COV_FINAL" -e FUZZ_IMAGE_ID="$$($(_RT_IMAGE_ID_CMD))" -e FUZZ_LIVE_SEEDS_TAR="$$GUEST_LIVE_SEEDS_TAR" -v $(CURDIR):/ruby-fuzzer $(FUZZ_DOCKER_IMAGE) ./report/coverage.sh \
 )
 endef
 
@@ -324,12 +332,12 @@ publish:
 
 fuzzer-bench: docker-build
 	$(ECHO) "benchmarking fuzzer feature matrix"
-	$(Q) docker run --rm $(FUZZ_TMPFS_FLAGS) $(TARGETS_DOCKER_ENV) $(_DOCKER_EXTRA_MOUNTS) -v $(CURDIR):/ruby-fuzzer $(FUZZ_DOCKER_IMAGE) ruby ./runtime/fuzzer_bench.rb --json tmp/fuzzer-bench/fuzzer-bench.json $(FUZZER_BENCH_ARGS)
+	$(Q) $(_FUZZ_RT) run --rm $(_RT_RUN_FLAGS) $(FUZZ_TMPFS_FLAGS) $(TARGETS_DOCKER_ENV) $(_DOCKER_EXTRA_MOUNTS) -v $(CURDIR):/ruby-fuzzer $(FUZZ_DOCKER_IMAGE) ruby ./runtime/fuzzer_bench.rb --json tmp/fuzzer-bench/fuzzer-bench.json $(FUZZER_BENCH_ARGS)
 
 accel: docker-build targets-sync
 	$(ECHO) "running SIMD vs SWAR differential accel fuzzer"
 	$(Q) $(MAKEDIRS) $(FUZZ_DIR)
-	$(Q) docker run --rm $(FUZZ_TMPFS_FLAGS) $(TARGETS_DOCKER_ENV) $(_DOCKER_EXTRA_MOUNTS) -e ACCEL_TIME -e ACCEL_FUZZ_ARGS -e ACCEL_BIN -e ACCEL_ARTIFACT_DIR -v $(CURDIR):/ruby-fuzzer $(FUZZ_DOCKER_IMAGE) ./test/test_accel.sh
+	$(Q) $(_FUZZ_RT) run --rm $(_RT_RUN_FLAGS) $(FUZZ_TMPFS_FLAGS) $(TARGETS_DOCKER_ENV) $(_DOCKER_EXTRA_MOUNTS) -e ACCEL_TIME -e ACCEL_FUZZ_ARGS -e ACCEL_BIN -e ACCEL_ARTIFACT_DIR -v $(CURDIR):/ruby-fuzzer $(FUZZ_DOCKER_IMAGE) ./test/test_accel.sh
 
 TEST_JOBS ?=
 TEST_FORCE ?= 0
@@ -343,17 +351,17 @@ test:
 	$(Q) $(MAKE) docker-build targets-sync
 	$(Q) if [ "$(TEST_FORCE)" = "1" ]; then rm -f build/test/stamps/*.stamp; fi
 	$(ECHO) "running dependency-tracked ruby-fuzzer test suite inside container"
-	$(Q) docker run --rm $(FUZZ_TMPFS_FLAGS) $(FUZZ_CCACHE_FLAGS) $(TARGETS_DOCKER_ENV) $(_DOCKER_EXTRA_MOUNTS) -v $(CURDIR):/ruby-fuzzer $(FUZZ_DOCKER_IMAGE) /bin/bash -c "jobs='$(TEST_JOBS)'; [ -n \"\$$jobs\" ] || jobs=\"\$$(nproc 2>/dev/null || echo 4)\"; make $(FUZZ_AFL_STAMP) && make -j\"\$$jobs\" _test-all"
+	$(Q) $(_FUZZ_RT) run --rm $(_RT_RUN_FLAGS) $(FUZZ_TMPFS_FLAGS) $(FUZZ_CCACHE_FLAGS) $(TARGETS_DOCKER_ENV) $(_DOCKER_EXTRA_MOUNTS) -v $(CURDIR):/ruby-fuzzer $(FUZZ_DOCKER_IMAGE) /bin/bash -c "jobs='$(TEST_JOBS)'; [ -n \"\$$jobs\" ] || jobs=\"\$$(nproc 2>/dev/null || echo 4)\"; make $(FUZZ_AFL_STAMP) && make -j\"\$$jobs\" _test-all"
 
 test-targets test-prism-diff test-afl-patch test-sanitizers test-sankey test-accel test-oss-fuzz test-triage:
 	$(Q) $(MAKE) docker-build targets-sync
 	$(Q) if [ "$(TEST_FORCE)" = "1" ]; then rm -f build/test/stamps/*.stamp; fi
-	$(Q) docker run --rm $(FUZZ_TMPFS_FLAGS) $(FUZZ_CCACHE_FLAGS) $(TARGETS_DOCKER_ENV) $(_DOCKER_EXTRA_MOUNTS) -v $(CURDIR):/ruby-fuzzer $(FUZZ_DOCKER_IMAGE) /bin/bash -c "jobs='$(TEST_JOBS)'; [ -n \"\$$jobs\" ] || jobs=\"\$$(nproc 2>/dev/null || echo 4)\"; make $(FUZZ_AFL_STAMP) && make -j\"\$$jobs\" $@"
+	$(Q) $(_FUZZ_RT) run --rm $(_RT_RUN_FLAGS) $(FUZZ_TMPFS_FLAGS) $(FUZZ_CCACHE_FLAGS) $(TARGETS_DOCKER_ENV) $(_DOCKER_EXTRA_MOUNTS) -v $(CURDIR):/ruby-fuzzer $(FUZZ_DOCKER_IMAGE) /bin/bash -c "jobs='$(TEST_JOBS)'; [ -n \"\$$jobs\" ] || jobs=\"\$$(nproc 2>/dev/null || echo 4)\"; make $(FUZZ_AFL_STAMP) && make -j\"\$$jobs\" $@"
 
 test-targets-% test-triage-%:
 	$(Q) $(MAKE) docker-build targets-sync
 	$(Q) if [ "$(TEST_FORCE)" = "1" ]; then rm -f build/test/stamps/*.stamp; fi
-	$(Q) docker run --rm $(FUZZ_TMPFS_FLAGS) $(FUZZ_CCACHE_FLAGS) $(TARGETS_DOCKER_ENV) $(_DOCKER_EXTRA_MOUNTS) -v $(CURDIR):/ruby-fuzzer $(FUZZ_DOCKER_IMAGE) /bin/bash -c "jobs='$(TEST_JOBS)'; [ -n \"\$$jobs\" ] || jobs=\"\$$(nproc 2>/dev/null || echo 4)\"; make $(FUZZ_AFL_STAMP) && make -j\"\$$jobs\" $@"
+	$(Q) $(_FUZZ_RT) run --rm $(_RT_RUN_FLAGS) $(FUZZ_TMPFS_FLAGS) $(FUZZ_CCACHE_FLAGS) $(TARGETS_DOCKER_ENV) $(_DOCKER_EXTRA_MOUNTS) -v $(CURDIR):/ruby-fuzzer $(FUZZ_DOCKER_IMAGE) /bin/bash -c "jobs='$(TEST_JOBS)'; [ -n \"\$$jobs\" ] || jobs=\"\$$(nproc 2>/dev/null || echo 4)\"; make $(FUZZ_AFL_STAMP) && make -j\"\$$jobs\" $@"
 else
 include test/tests.mk
 
