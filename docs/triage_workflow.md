@@ -31,6 +31,7 @@ GitHub does not support private draft issues inside a public repository—any is
 
 - **Zero accidental disclosure**: Even if an automated triage pass misclassifies a memory-safety or sanitizer-bypass bug as non-security, it never lands in a public tracker.
 - **Full GitHub UI / mobile review**: Review reproducers, add internal scratch notes, and approve findings from anywhere.
+- **Reproducible verification**: Every finding draft should include exact checkout, build, and run commands (e.g. in a collapsible `<details><summary>Verification steps</summary>` block) showing how the bug was verified against the cited SHA/version.
 - **Clean public promotion**: Only the verified issue body is copied to public `stevenjohnstone/fuzzkit`—private scratch comments stay in `fuzzkit-triage`.
 
 ## Label Taxonomy

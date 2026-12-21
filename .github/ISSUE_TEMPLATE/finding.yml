@@ -52,6 +52,22 @@ body:
     validations:
       required: true
   - type: textarea
+    id: verification
+    attributes:
+      label: Verification Steps
+      description: Exact checkout, build, and run commands used to verify the bug reproduces (can be wrapped in a collapsible `<details>` block)
+      placeholder: |
+        <details>
+        <summary>Verification steps</summary>
+
+        ```sh
+        git clone --depth=1 https://github.com/owner/repo.git && cd repo
+        # exact build & run commands + observed output
+        ```
+        </details>
+    validations:
+      required: true
+  - type: textarea
     id: notes
     attributes:
       label: Root Cause / Triage Notes
