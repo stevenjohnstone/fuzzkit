@@ -211,6 +211,18 @@ class PatchSlabSanTest < Minitest::Test
     File.write(File.join(root, "include", "ruby", "internal", "core", "rtypeddata.h"), <<~'C')
       #define RTYPEDDATA(obj)              RBIMPL_CAST((struct RTypedData *)(obj))
     C
+
+    File.write(File.join(root, "gc.c"), <<~'C')
+      static void gc_ref_update_array(void *objspace, VALUE v) {
+          if (ARY_SHARED_P(v)) {
+              if (RB_TYPE_P(new_root, T_ARRAY) && ARY_EMBED_P(new_root) && new_root != old_root) {
+                  size_t offset = (size_t)(RARRAY(v)->as.heap.ptr - RARRAY(old_root)->as.ary);
+                  GC_ASSERT(RARRAY(v)->as.heap.ptr >= RARRAY(old_root)->as.ary);
+                  RARRAY(v)->as.heap.ptr = RARRAY(new_root)->as.ary + offset;
+              }
+          }
+      }
+    C
   end
 
   def test_apply_patches_default_c_and_type_check_headers_idempotently

@@ -28,8 +28,28 @@ module PatchSlabSan
 
     changed = false
     changed = true if patch_default_c!(default_c)
+    changed = true if patch_gc_c!(File.join(ruby_root, "gc.c"))
     changed = true if patch_type_check_headers!(ruby_root)
     changed
+  end
+
+  def patch_gc_c!(path)
+    return false unless File.file?(path)
+
+    src = File.read(path)
+    return false if src.include?("SLAB_SAN_GC_OLD_ROOT")
+
+    # gc_ref_update_array() computes pointer offset against `old_root` after
+    # UPDATE_IF_MOVED() has turned `old_root` into T_MOVED (0x1e). It only takes
+    # the address of `as.ary` without dereferencing the moved slot.
+    target = "            size_t offset = (size_t)(RARRAY(v)->as.heap.ptr - RARRAY(old_root)->as.ary);\n" \
+             "            GC_ASSERT(RARRAY(v)->as.heap.ptr >= RARRAY(old_root)->as.ary);"
+    replacement = "            /* SLAB_SAN_GC_OLD_ROOT: old_root is T_MOVED here; only its address is used */\n" \
+                  "            size_t offset = (size_t)(RARRAY(v)->as.heap.ptr - RBIMPL_CAST((struct RArray *)(old_root))->as.ary);\n" \
+                  "            GC_ASSERT(RARRAY(v)->as.heap.ptr >= RBIMPL_CAST((struct RArray *)(old_root))->as.ary);"
+    src = replace_once!(src, target, replacement)
+    File.write(path, src)
+    true
   end
 
   def patch_default_c!(path)
