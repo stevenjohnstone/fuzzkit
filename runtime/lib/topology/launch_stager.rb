@@ -210,8 +210,8 @@ module RubyFuzzer
         need_seed_copy = false
         if seeds_meta["filter"] == "self_pass"
           ckey = seeds_meta["cache_key"] || w["fuzzer"] || wid
-          passing = filtered_seed_cache[ckey]
-          unless passing
+          cached = filtered_seed_cache[ckey]
+          unless cached
             pass_env = self_pass_env_for(seeds_meta, afl_launch)
             co = w["cross_oracle"].is_a?(Hash) ? w["cross_oracle"] : nil
             exec_cmd = co ? [co.fetch("qemu_bin"), "-L", co.fetch("sysroot"), bin_path] : [bin_path]
@@ -219,6 +219,8 @@ module RubyFuzzer
             seed_timeout = ENV.fetch("FUZZ_SEED_FILTER_TIMEOUT", "5").to_s
             probe_cmd = timeout_bin ? ["timeout", "-k", "2", seed_timeout, *exec_cmd] : exec_cmd
             passing = []
+            crashing = []
+            timed_out = []
             q = Queue.new
             base_seed_files.each { |f| q << f }
             mu = Mutex.new
@@ -231,14 +233,46 @@ module RubyFuzzer
                     f = nil
                   end
                   break unless f
-                  next unless system(pass_env, *probe_cmd, f, [:out, :err] => File::NULL)
 
-                  mu.synchronize { passing << f }
+                  ok = system(pass_env, *probe_cmd, f, [:out, :err] => File::NULL)
+                  st = $?
+                  if ok
+                    mu.synchronize { passing << f }
+                  elsif timeout_bin && st && st.exitstatus == 124
+                    mu.synchronize { timed_out << f }
+                  else
+                    mu.synchronize { crashing << f }
+                  end
                 end
               end
             end.each(&:join)
             passing.sort!
-            filtered_seed_cache[ckey] = passing
+            crashing.sort!
+            timed_out.sort!
+
+            seed_crashes_dir = nil
+            unless crashing.empty?
+              safe_ckey = ckey.to_s.gsub(/[^A-Za-z0-9_.-]+/, "_")
+              worker_seed_dir = File.join(fuzz_dir, "seed-crashes", safe_ckey)
+              seed_crashes_dir = File.join(worker_seed_dir, "crashes")
+              FileUtils.rm_rf(worker_seed_dir)
+              FileUtils.mkdir_p(seed_crashes_dir)
+              File.write(File.join(worker_seed_dir, "cmdline"), "#{exec_cmd.join("\n")}\n")
+              crashing.each_with_index do |cf, idx|
+                safe_base = File.basename(cf).gsub(/[^A-Za-z0-9_.-]+/, "_")
+                dest = File.join(seed_crashes_dir, format("id:seed_%06d,src:%s", idx, safe_base))
+                FileUtils.cp(cf, dest)
+              end
+              warn "[self_pass] #{ckey}: kept #{passing.size}/#{base_seed_files.size} seeds (#{crashing.size} crashing -> #{seed_crashes_dir}, #{timed_out.size} timed out)"
+            end
+
+            cached = { passing: passing, crashing_count: crashing.size, timed_out_count: timed_out.size, seed_crashes_dir: seed_crashes_dir }
+            filtered_seed_cache[ckey] = cached
+          end
+          passing = cached[:passing]
+          if cached[:crashing_count] > 0
+            seeds_meta["crashing_seeds"] = cached[:crashing_count]
+            seeds_meta["seed_crashes_dir"] = cached[:seed_crashes_dir]
           end
           if passing.empty?
             raise TopologyError, "Seed filter 'self_pass' for worker '#{wid}' (#{w['fuzzer'] || ckey}) matched 0 of #{base_seed_files.size} seeds; verify differential baseline/candidate compatibility."

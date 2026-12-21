@@ -308,11 +308,15 @@ module FuzzTriage
              elsif testcases_dir == "tmp/fuzz/report/triage"
                resolve_topology(triage_dir: testcases_dir)
              end
-      if topo
-        dirs = RubyFuzzer::Topology.sync_group_dirs(topo, base_dir: parent_dir)
-        return dirs unless dirs.empty?
-      end
-      output_dirs
+      result = if topo
+                 dirs = RubyFuzzer::Topology.sync_group_dirs(topo, base_dir: parent_dir)
+                 dirs.empty? ? output_dirs : dirs
+               else
+                 output_dirs
+               end
+      seed_crashes_dir = File.join(parent_dir, "seed-crashes")
+      result = result + [seed_crashes_dir] if Dir.exist?(seed_crashes_dir) && !result.include?(seed_crashes_dir)
+      result
     end
 
     def workspace_default_triage_dir

@@ -1095,6 +1095,86 @@ class LaunchAndStatusTest < Minitest::Test
     end
   end
 
+  def test_self_pass_preserves_crashing_seeds_for_triage
+    Dir.mktmpdir do |dir|
+      fuzz_dir = File.join(dir, "tmp", "fuzz")
+      corpus_dir = File.join(fuzz_dir, "corpus")
+      bin_dir = File.join(fuzz_dir, "bin")
+      triage_dir = File.join(fuzz_dir, "report", "triage")
+      afl_dir = File.join(fuzz_dir, "afl")
+      seed_dir = File.join(dir, "staged-seeds")
+      FileUtils.mkdir_p([corpus_dir, bin_dir, triage_dir, afl_dir])
+
+      File.write(File.join(corpus_dir, "good.bin"), "ok\n")
+      File.write(File.join(corpus_dir, "bad.bin"), "crash\n")
+
+      fake_bin = File.join(bin_dir, "fuzz.fake")
+      File.write(fake_bin, "#!/bin/sh\ngrep -q crash \"$1\" && exit 134\nexit 0\n")
+      File.chmod(0o755, fake_bin)
+
+      launch_plan = {
+        "fuzz_dir" => fuzz_dir,
+        "corpus_dir" => corpus_dir,
+        "default_corpus_dir" => corpus_dir,
+        "bin_dir" => bin_dir,
+        "primary_afl_dir" => afl_dir,
+        "staging" => {},
+        "workers" => [
+          {
+            "id" => "main",
+            "kind" => "afl",
+            "fuzzer" => "fuzz.fake",
+            "tmpdir" => File.join(dir, "tmpdir-main"),
+            "seeds" => {
+              "filter" => "self_pass",
+              "cache_key" => "fuzz.fake_pass",
+              "bin_path" => fake_bin,
+              "seed_dir" => seed_dir
+            },
+            "afl_launch" => {
+              "bin_name" => "fuzz.fake",
+              "env_prefix" => [],
+              "afl_args_pre_input" => [],
+              "afl_args_post_input" => [],
+              "target_cmd" => [fake_bin, "@@"]
+            }
+          }
+        ]
+      }
+
+      staged = nil
+      prev_stderr = $stderr
+      err_io = StringIO.new
+      begin
+        $stderr = err_io
+        staged = RubyFuzzer::Topology.stage_launch!(launch_plan, fuzz_root: File.expand_path("../..", __dir__))
+      ensure
+        $stderr = prev_stderr
+      end
+
+      w = staged["workers"].first
+      assert_equal [File.join(corpus_dir, "good.bin")], w.dig("seeds", "selected_files")
+      assert_equal 1, w.dig("seeds", "crashing_seeds")
+      crashes_dir = w.dig("seeds", "seed_crashes_dir")
+      assert Dir.exist?(crashes_dir), "expected seed-crashes dir to exist"
+      saved = Dir.glob(File.join(crashes_dir, "id:seed_*"))
+      assert_equal 1, saved.size
+      assert_equal "crash\n", File.read(saved.first)
+      cmdline_path = File.join(crashes_dir, "../cmdline")
+      assert File.file?(cmdline_path)
+      assert_includes File.read(cmdline_path), fake_bin
+      assert_includes err_io.string, "[self_pass] fuzz.fake_pass: kept 1/2 seeds (1 crashing"
+
+      # Verify triage output dir discovery includes seed-crashes/
+      require_relative "../../triage/triage"
+      resolved = FuzzTriage.resolve_triage_output_dirs(
+        output_dirs: ["tmp/fuzz/afl", "tmp/fuzz/afl-ijon"],
+        testcases_dir: triage_dir
+      )
+      assert_includes resolved, File.join(fuzz_dir, "seed-crashes")
+    end
+  end
+
   private
 
   def with_afl_tmpdirs(worker_ids)
