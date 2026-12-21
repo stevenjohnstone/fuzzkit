@@ -10,7 +10,7 @@ stack: "AFL++, Prism, ASan/UBSan, custom AST mutators, differential oracles"
 
 Unit tests only check inputs anticipated ahead of time; guided fuzzing explores millions of inputs per minute, steering itself toward untested code paths and edge cases automatically. Beneath Ruby's syntax sits a lot of C and Rust: hand-written parsers, bytecode compilers, garbage collectors, regex engines, and native extensions for XML, YAML, JSON, HTTP, and ZIP. A single unchecked corner case in any of those layers can mean a crash, a hang, or two parsers quietly disagreeing on the same payload.
 
-`fuzzkit` pairs **[AFL++](https://aflplus.plus/)** ([Fioraldi et al., WOOT 2020](https://www.usenix.org/conference/woot20/presentation/fioraldi)) with **[Prism](https://github.com/ruby/prism)** and **differential oracles** to exercise Ruby gems, C extensions, and the Ruby language toolchain. During development it turned up **258 distinct publicly reported bugs (200 fixed)** across 13 projects (often batched into grouped upstream issues to avoid tracker spam):
+`fuzzkit` pairs **[AFL++](https://aflplus.plus/)** ([Fioraldi et al., WOOT 2020](https://www.usenix.org/conference/woot20/presentation/fioraldi)) with **[Prism](https://github.com/ruby/prism)** and **differential oracles** to exercise Ruby gems, C extensions, and the Ruby language toolchain. During development it turned up **258 distinct publicly reported bugs (206 fixed)** across 13 projects (often batched into grouped upstream issues to avoid tracker spam):
 
 ```ledger
 TARGET                                       BUGS    FIXED   RESOLUTION
@@ -19,11 +19,11 @@ ruby/prism         (default Ruby parser)       141     141   [##########] 100%
 CRuby              (parse.y, compiler, VM)      35      27   [########..]  77%
 mruby/mruby        (embedded Ruby VM)           26      26   [##########] 100%
 ruby/psych         (YAML parser/emitter)        20       2   [#.........]  10%
-tenderlove/zruby   (Zig Ruby 4.1 VM)            18       0   [..........]   0%
+tenderlove/zruby   (Zig Ruby 4.1 VM)            18       6   [###.......]  33%
 ecosystem gems     (rubyzip, nokogiri, uri,     18       4   [##........]  22%
                     json, rack, ox)
 ----------------------------------------------------------------------------
-TOTAL PUBLIC                                   258     200   [########..]  78%
+TOTAL PUBLIC                                   258     206   [########..]  80%
 ```
 
 ```ledger
