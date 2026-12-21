@@ -88,18 +88,43 @@ module RunLogger
     }
   end
 
+  def percentile(sorted, p)
+    return nil if sorted.empty?
+
+    idx = ((sorted.size - 1) * p).round
+    sorted[idx]
+  end
+
   def parse_triage(ws)
     path = File.join(ws, "report", "triage", "clusters.json")
-    return { "buckets" => nil, "clusters" => nil } unless File.file?(path)
+    return { "buckets" => nil, "clusters" => nil, "find_times_ms" => nil } unless File.file?(path)
 
     data = JSON.parse(File.read(path))
     sum = data["summary"] || {}
+    times_ms = Array(data["clusters"])
+               .filter_map { |c| c["first_elapsed_ms"] }
+               .map(&:to_i)
+               .select { |v| v >= 0 }
+               .sort
+    find_times = if times_ms.empty?
+                   nil
+                 else
+                   {
+                     "count" => times_ms.size,
+                     "min" => times_ms.first,
+                     "p50" => percentile(times_ms, 0.50),
+                     "p90" => percentile(times_ms, 0.90),
+                     "max" => times_ms.last,
+                     "all" => times_ms
+                   }
+                 end
     {
       "buckets" => sum["bucket_count"],
-      "clusters" => sum["cluster_count"]
+      "clusters" => sum["cluster_count"],
+      "find_times_ms" => find_times
     }
   rescue StandardError
-    { "buckets" => nil, "clusters" => nil }
+    { "buckets" => nil, "clusters" => nil, "find_times_ms" => nil }
   end
 
   def parse_coverage(ws)
@@ -178,6 +203,7 @@ module RunLogger
       "hangs" => stats["hangs"],
       "buckets" => triage["buckets"],
       "clusters" => triage["clusters"],
+      "find_times_ms" => triage["find_times_ms"],
       "coverage" => cov,
       "notes" => note.to_s
     }
@@ -226,6 +252,26 @@ module RunLogger
     parts.empty? ? "—" : parts.join(" / ")
   end
 
+  def human_dur_ms(ms)
+    return "—" unless ms
+
+    if ms < 1000
+      "#{ms}ms"
+    else
+      human_dur((ms / 1000.0).round)
+    end
+  end
+
+  def format_find_times_cell(ft)
+    return "—" unless ft.is_a?(Hash) && ft["min"]
+
+    if ft["count"].to_i <= 1
+      human_dur_ms(ft["min"])
+    else
+      "#{human_dur_ms(ft["min"])} / #{human_dur_ms(ft["p50"])} / #{human_dur_ms(ft["max"])}"
+    end
+  end
+
   def rebuild_markdown
     records = []
     if File.file?(JSONL_PATH)
@@ -244,8 +290,8 @@ module RunLogger
       "> [!NOTE]",
       "> Never record embargoed vulnerability details here — use generic notes (e.g. `1 private finding`) until upstream publishes.",
       "",
-      "| Date (UTC) | Campaign | Repo SHA | Targets | Duration | Execs (Rate) | Corpus | Coverage | Crashes / Hangs | Clusters | Notes |",
-      "| --- | --- | --- | --- | ---: | ---: | ---: | --- | ---: | ---: | --- |"
+      "| Date (UTC) | Campaign | Repo SHA | Targets | Duration | Execs (Rate) | Corpus | Coverage | Crashes / Hangs | Clusters | Find Times (min/p50/max) | Notes |",
+      "| --- | --- | --- | --- | ---: | ---: | ---: | --- | ---: | ---: | ---: | --- |"
     ]
 
     records.reverse_each do |r|
@@ -261,8 +307,9 @@ module RunLogger
              "#{r["crashes"] || 0} / #{r["hangs"] || 0}"
            end
       clusters = r["clusters"].nil? ? "—" : r["clusters"].to_s
+      find_times = format_find_times_cell(r["find_times_ms"])
       note = r["notes"].to_s.gsub("|", "\\|")
-      lines << "| #{date} | `#{r["campaign"]}` | `#{r["repo_sha"]}` | #{targets} | #{human_dur(r["duration_s"])} | #{exec_str} | #{corpus} | #{format_cov_cell(r["coverage"] || {})} | #{ch} | #{clusters} | #{note} |"
+      lines << "| #{date} | `#{r["campaign"]}` | `#{r["repo_sha"]}` | #{targets} | #{human_dur(r["duration_s"])} | #{exec_str} | #{corpus} | #{format_cov_cell(r["coverage"] || {})} | #{ch} | #{clusters} | #{find_times} | #{note} |"
     end
 
     File.write(MD_PATH, "#{lines.join("\n")}\n")
