@@ -14,5 +14,6 @@ Deep-dive guides and README media assets:
 | [`differential_fuzzing.md`](differential_fuzzing.md) | Prism vs. `parse.y` diffing, `ISeq#disasm` & ZJIT HIR equivalence, and `known_issues.yml`. |
 | [`cruby_stability.md`](cruby_stability.md) | Diagnosing and fixing non-determinism in CRuby fuzzing targets. |
 | [`fuzz_triage_cheatsheet.md`](fuzz_triage_cheatsheet.md) | Quick reference for triage, minimization, clustering, and bisection. |
+| [`triage_workflow.md`](triage_workflow.md) | Private triage inbox (`fuzzkit-triage`), AI transparency labels, and automated promotion to public findings. |
 
 Media: [`demo.gif`](demo.gif), [`monitor_demo.gif`](monitor_demo.gif), and [`report_demo.gif`](report_demo.gif).

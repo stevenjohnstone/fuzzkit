@@ -173,7 +173,7 @@ When fuzzing uncovers multiple non-security bugs in an upstream project, we trac
 
 We then open a single grouped **omnibus issue** in the upstream project with a concise summary table linking back to the individual `fuzzkit` finding issues—keeping upstream trackers clean while letting maintainers triage or fix items at their own pace. *(Potential security or embargoed bugs are never filed publicly here and follow coordinated disclosure per [`SECURITY.md`](SECURITY.md).)*
 
-**AI Transparency & Review Gate:** Any issue drafted or created by an AI agent is permanently labeled `ai-generated`. A human reviews the reproducer, root cause, and disclosure scope before applying `human-reviewed` (agents never apply `human-reviewed`). Only `human-reviewed` findings are linked into upstream omnibus issues.
+**AI Transparency & Review Gate:** Any issue drafted or created by an AI agent is permanently labeled `ai-generated`. A human reviews the reproducer, root cause, and disclosure scope before applying `human-reviewed` (agents never apply `human-reviewed`). Only `human-reviewed` findings are linked into upstream omnibus issues. See **[`docs/triage_workflow.md`](docs/triage_workflow.md)** for the private triage inbox (`fuzzkit-triage`) and automated promotion workflow.
 
 ---
 
