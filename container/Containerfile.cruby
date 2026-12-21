@@ -1,3 +1,4 @@
+# syntax=docker/dockerfile:1
 # Derived container image for CRuby / Prism / cross-arch / ZRuby-MMTk fuzzing.
 # Layers bleeding-edge CRuby master (with mainline Prism synced in),
 # /opt/ruby-vmcheck (VM_CHECK_MODE=1 + YJIT + ZJIT), Rust, and 32-bit ARM/PPC
@@ -5,6 +6,7 @@
 ARG BASE_IMAGE=ruby-fuzzer:latest
 FROM ${BASE_IMAGE}
 
+ARG TARGETARCH
 USER root
 
 # 32-bit cross-toolchains and QEMU user emulators (arm32 / ppc cross-oracle)
@@ -38,7 +40,8 @@ ARG RUBY_GIT_REF=b43c5d7f6e19f52c918d2f6c554b38061cb005e8
 ARG PRISM_GIT_REF=c8bed4a27b52443d62ff79371280104f35a97ee5
 ENV RUBY_ORACLE_DIR=/opt/ruby
 COPY container/sync_prism_into_ruby.rb /tmp/sync_prism_into_ruby.rb
-RUN rm -rf /opt/ruby \
+RUN --mount=type=cache,id=fuzzkit-ccache-${TARGETARCH},target=/ccache \
+    rm -rf /opt/ruby \
     && git init /opt/ruby \
     && git -C /opt/ruby fetch --depth=1 https://github.com/ruby/ruby.git "${RUBY_GIT_REF}" \
     && git -C /opt/ruby checkout FETCH_HEAD \
@@ -46,7 +49,18 @@ RUN rm -rf /opt/ruby \
     && git -C /tmp/prism fetch --depth=1 https://github.com/ruby/prism.git "${PRISM_GIT_REF}" \
     && git -C /tmp/prism checkout FETCH_HEAD \
     && ruby /tmp/sync_prism_into_ruby.rb /tmp/prism /opt/ruby \
-    && cd /opt/ruby && ./autogen.sh && ./configure --disable-install-doc && make && make install \
+    && cd /opt/ruby \
+    && ./autogen.sh \
+    && CC="ccache clang" \
+       CFLAGS="-O2 -g -fno-omit-frame-pointer" \
+       LDFLAGS="" \
+       CCACHE_BASEDIR=/opt \
+       CCACHE_SLOPPINESS=file_macro,time_macros,include_file_mtime,include_file_ctime \
+       ./configure --cache-file=/opt/ruby/.config.cache --disable-install-doc \
+    && CCACHE_BASEDIR=/opt \
+       CCACHE_SLOPPINESS=file_macro,time_macros,include_file_mtime,include_file_ctime \
+       make -j"$(nproc)" \
+    && make install \
     && sed -i 's|^BASERUBY = .*|BASERUBY = /usr/local/bin/ruby --disable=gems|' /opt/ruby/Makefile \
     && git config --system --add safe.directory /opt/ruby \
     && cd /tmp/prism && ruby templates/template.rb \
@@ -57,12 +71,18 @@ RUN rm -rf /opt/ruby \
 
 # Stock (unpatched) VM_CHECK_MODE=1 CRuby with YJIT + ZJIT installed under
 # /opt/ruby-vmcheck and exposed as /usr/local/bin/ruby.vmcheck.
-RUN mkdir -p /tmp/ruby-vmcheck \
+RUN --mount=type=cache,id=fuzzkit-ccache-${TARGETARCH},target=/ccache \
+    mkdir -p /tmp/ruby-vmcheck \
     && cp -a /opt/ruby/. /tmp/ruby-vmcheck/ \
     && make -C /tmp/ruby-vmcheck distclean \
     && cd /tmp/ruby-vmcheck \
-    && ./configure --prefix=/opt/ruby-vmcheck --disable-install-doc --enable-yjit --enable-zjit cppflags="-DVM_CHECK_MODE=1" \
-    && make \
+    && CC="ccache clang" \
+       CCACHE_BASEDIR=/tmp \
+       CCACHE_SLOPPINESS=file_macro,time_macros,include_file_mtime,include_file_ctime \
+       ./configure --prefix=/opt/ruby-vmcheck --disable-install-doc --enable-yjit --enable-zjit cppflags="-DVM_CHECK_MODE=1" \
+    && CCACHE_BASEDIR=/tmp \
+       CCACHE_SLOPPINESS=file_macro,time_macros,include_file_mtime,include_file_ctime \
+       make -j"$(nproc)" \
     && make install \
     && ln -sf /opt/ruby-vmcheck/bin/ruby /usr/local/bin/ruby.vmcheck \
     && cd / \
@@ -71,9 +91,11 @@ RUN mkdir -p /tmp/ruby-vmcheck \
 # Refresh prebuilt static CRuby trees (/opt/ruby-afl/{nosan,ubsan,asan}) against
 # the bleeding-edge /opt/ruby commit so :ruby_afl builds match RUBY_ORACLE_DIR.
 COPY container/build_prebuilt_rubies.sh /tmp/build_prebuilt_rubies.sh
-RUN chmod +x /tmp/build_prebuilt_rubies.sh \
-    && /tmp/build_prebuilt_rubies.sh /opt/ruby /opt/ruby-afl \
-    && rm -f /tmp/build_prebuilt_rubies.sh
+RUN --mount=type=cache,id=fuzzkit-ccache-${TARGETARCH},target=/ccache \
+    chmod +x /tmp/build_prebuilt_rubies.sh \
+    && CONFIGURE_CACHE_FILE=/opt/ruby/.config.cache \
+       /tmp/build_prebuilt_rubies.sh /opt/ruby /opt/ruby-afl \
+    && rm -f /tmp/build_prebuilt_rubies.sh /opt/ruby/.config.cache
 
 USER ubuntu
 WORKDIR /ruby-fuzzer

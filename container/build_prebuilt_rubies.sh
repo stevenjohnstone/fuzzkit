@@ -8,6 +8,14 @@ OUT_BASE="${2:-/opt/ruby-afl}"
 JOBS="$(nproc 2>/dev/null || echo 4)"
 WITH_EXT="stringio,strscan,date,coverage,json,cgi/escape"
 VARIANTS="${PREBUILT_VARIANTS:-nosan ubsan asan}"
+if command -v ccache >/dev/null 2>&1 && [ "${PREBUILT_USE_CCACHE:-1}" != "0" ]; then
+  BUILD_CC="ccache clang"
+  export CCACHE_BASEDIR="${CCACHE_BASEDIR:-/opt}"
+  export CCACHE_NOHASHDIR="${CCACHE_NOHASHDIR:-1}"
+  export CCACHE_SLOPPINESS="${CCACHE_SLOPPINESS:-file_macro,time_macros,include_file_mtime,include_file_ctime}"
+else
+  BUILD_CC="clang"
+fi
 
 if git -c safe.directory='*' -C "$RUBY_SRC_REPO" rev-parse HEAD >/dev/null 2>&1; then
   RUBY_HEAD="$(git -c safe.directory='*' -C "$RUBY_SRC_REPO" rev-parse HEAD)"
@@ -49,12 +57,25 @@ build_variant() {
     "$dir/ccan/list" \
     "$dir/dmyext"
 
+  local cache_args=()
+  if [ "$name" = "nosan" ] && [ -n "${CONFIGURE_CACHE_FILE:-}" ] && [ -f "$CONFIGURE_CACHE_FILE" ]; then
+    grep -vi 'baseruby' "$CONFIGURE_CACHE_FILE" > "$dir/.config.cache" || true
+    cache_args+=(--cache-file="$dir/.config.cache")
+  fi
+
+  local baseruby_args=()
+  if command -v ruby >/dev/null 2>&1; then
+    baseruby_args+=(--with-baseruby="$(command -v ruby)")
+  fi
+
   (
     cd "$dir"
-    CC="clang" \
+    CC="$BUILD_CC" \
     CFLAGS="$cflags" \
     LDFLAGS="$ldflags" \
       "$CLEAN_SRC/configure" \
+        "${cache_args[@]}" \
+        "${baseruby_args[@]}" \
         --disable-shared \
         --disable-install-doc \
         --disable-yjit \
@@ -65,6 +86,7 @@ build_variant() {
         --with-ext="$WITH_EXT"
     ASAN_OPTIONS=detect_leaks=0 make -j"$JOBS" ruby
   )
+  rm -f "$dir/.config.cache"
 
   # Generate static_ext_preload.inc for ruby_afl_runner.c
   ruby -e '
@@ -112,4 +134,7 @@ for variant in $VARIANTS; do
   esac
 done
 
+if [ "$BUILD_CC" = "ccache clang" ]; then
+  ccache -s || true
+fi
 echo "[prebuilt-ruby] Done: $(du -sh "$OUT_BASE"/* | tr '\n' ' ')"
