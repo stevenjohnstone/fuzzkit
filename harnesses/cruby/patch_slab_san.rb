@@ -1,12 +1,15 @@
 #!/usr/bin/env ruby
 # frozen_string_literal: true
 
-# Injects RUBY_FUZZ_SLAB_SAN into CRuby's gc/default/default.c:
+# Injects RUBY_FUZZ_SLAB_SAN into CRuby (gc/default/default.c + core headers):
 #   1. VWA intra-slab RVALUE 16-byte trailing redzone canaries across all size
 #      pools (40B/80B/160B/320B/640B), stamped in newobj_init() and verified in
 #      gc_obj_free() and verify_internal_consistency_i().
 #   2. ruby_xmalloc/xcalloc/xrealloc/xfree 16-byte head magic + 16-byte exact
 #      tail redzone (0xCD) + double-free detection + 0xDF free-poisoning.
+#   3. Strict RSTRING() / RARRAY() / RTYPEDDATA() macro type assertions in
+#      include/ruby/internal/core/{rstring,rarray,rtypeddata}.h (disable via
+#      -DSLAB_SAN_TYPE_CHECK=0 or #define SLAB_SAN_NO_TYPE_CHECK).
 #
 # Zero ASan FakeStack, zero arm64 coroutine/Ractor stack conflicts, 100%
 # compatible with CRuby's conservative GC, compaction, YJIT, and ZJIT.
@@ -15,6 +18,21 @@ module PatchSlabSan
   module_function
 
   def apply!(path)
+    if File.directory?(path)
+      ruby_root = path
+      default_c = File.join(ruby_root, "gc", "default", "default.c")
+    else
+      default_c = path
+      ruby_root = File.expand_path("../../..", path)
+    end
+
+    changed = false
+    changed = true if patch_default_c!(default_c)
+    changed = true if patch_type_check_headers!(ruby_root)
+    changed
+  end
+
+  def patch_default_c!(path)
     src = File.read(path)
     return false if src.include?("RUBY_FUZZ_SLAB_SAN")
 
@@ -72,6 +90,21 @@ module PatchSlabSan
                        ov->canary_lo, ov->canary_hi);
             }
         }
+        RBIMPL_SYMBOL_EXPORT_BEGIN()
+        RBIMPL_ATTR_NORETURN()
+        void
+        rb_slab_san_type_fail(const char *expected, VALUE obj, const char *file, int line)
+        {
+            if (RB_SPECIAL_CONST_P(obj)) {
+                rb_bug("[slab-san] %s type assertion failed at %s:%d: special const obj=0x%"PRIxVALUE" (type=%d)",
+                       expected, file, line, obj, (int)rb_type(obj));
+            }
+            else {
+                rb_bug("[slab-san] %s type assertion failed at %s:%d: obj=%p (builtin_type=%d, flags=0x%"PRIxVALUE")",
+                       expected, file, line, (void *)obj, (int)RB_BUILTIN_TYPE(obj), RBASIC(obj)->flags);
+            }
+        }
+        RBIMPL_SYMBOL_EXPORT_END()
         #else
         # ifndef RVALUE_OVERHEAD
         #  define RVALUE_OVERHEAD 0
@@ -312,6 +345,105 @@ module PatchSlabSan
     true
   end
 
+  def patch_type_check_headers!(ruby_root)
+    changed = false
+    specs = [
+      {
+        rel: "include/ruby/internal/core/rstring.h",
+        macro: "RSTRING",
+        struct_name: "RString",
+        ruby_type: "RUBY_T_STRING",
+        target: "#define RSTRING(obj)            RBIMPL_CAST((struct RString *)(obj))"
+      },
+      {
+        rel: "include/ruby/internal/core/rarray.h",
+        macro: "RARRAY",
+        struct_name: "RArray",
+        ruby_type: "RUBY_T_ARRAY",
+        target: "#define RARRAY(obj)            RBIMPL_CAST((struct RArray *)(obj))"
+      },
+      {
+        rel: "include/ruby/internal/core/rtypeddata.h",
+        macro: "RTYPEDDATA",
+        struct_name: "RTypedData",
+        ruby_type: "RUBY_T_DATA",
+        target: "#define RTYPEDDATA(obj)              RBIMPL_CAST((struct RTypedData *)(obj))"
+      }
+    ]
+
+    specs.each do |spec|
+      hdr = File.join(ruby_root, spec[:rel])
+      next unless File.exist?(hdr)
+
+      src = File.read(hdr)
+      next if src.include?("rb_slab_san_type_fail")
+
+      fn = "rbimpl_slab_san_#{spec[:macro].downcase}"
+      replacement = <<~C.chomp
+        #if defined(RUBY_FUZZ_SLAB_SAN) && !defined(SLAB_SAN_NO_TYPE_CHECK)
+        # ifndef SLAB_SAN_TYPE_CHECK
+        #  define SLAB_SAN_TYPE_CHECK 1
+        # endif
+        #endif
+        #if defined(SLAB_SAN_TYPE_CHECK) && SLAB_SAN_TYPE_CHECK
+        # include "ruby/internal/attr/noreturn.h"
+        struct #{spec[:struct_name]};
+        RBIMPL_SYMBOL_EXPORT_BEGIN()
+        RBIMPL_ATTR_NORETURN()
+        void rb_slab_san_type_fail(const char *expected, VALUE obj, const char *file, int line);
+        RBIMPL_SYMBOL_EXPORT_END()
+        static inline struct #{spec[:struct_name]} *
+        #{fn}(VALUE obj, const char *file, int line)
+        {
+            if (RB_UNLIKELY(RB_SPECIAL_CONST_P(obj) || RB_BUILTIN_TYPE(obj) != #{spec[:ruby_type]})) {
+                rb_slab_san_type_fail("#{spec[:macro]}", obj, file, line);
+            }
+            return RBIMPL_CAST((struct #{spec[:struct_name]} *)(obj));
+        }
+        # define #{spec[:macro]}(obj) #{fn}(RBIMPL_CAST((VALUE)(obj)), __FILE__, __LINE__)
+        #else
+        #{spec[:target]}
+        #endif
+      C
+
+      src = replace_once!(src, spec[:target], replacement)
+      if spec[:macro] == "RSTRING"
+        # Ensure RSTRING_PTR / RSTRING_END validate `str` before RB_FL_TEST_RAW dereferences it
+        src = replace_once!(
+          src,
+          "static inline char *\nRSTRING_PTR(VALUE str)\n{\n    char *ptr = RB_FL_TEST_RAW(str, RSTRING_NOEMBED) ?",
+          "static inline char *\nRSTRING_PTR(VALUE str)\n{\n    (void)RSTRING(str);\n    char *ptr = RB_FL_TEST_RAW(str, RSTRING_NOEMBED) ?"
+        )
+        src = replace_once!(
+          src,
+          "static inline char *\nRSTRING_END(VALUE str)\n{\n    char *ptr = RB_FL_TEST_RAW(str, RSTRING_NOEMBED) ?",
+          "static inline char *\nRSTRING_END(VALUE str)\n{\n    (void)RSTRING(str);\n    char *ptr = RB_FL_TEST_RAW(str, RSTRING_NOEMBED) ?"
+        )
+      elsif spec[:macro] == "RARRAY"
+        # Ensure RARRAY_EMBED_LEN / rb_array_len / rb_array_const_ptr validate before RB_FL_ANY_RAW
+        src = replace_once!(
+          src,
+          "RARRAY_EMBED_LEN(VALUE ary)\n{\n    RBIMPL_ASSERT_TYPE(ary, RUBY_T_ARRAY);",
+          "RARRAY_EMBED_LEN(VALUE ary)\n{\n    RBIMPL_ASSERT_TYPE(ary, RUBY_T_ARRAY);\n    (void)RARRAY(ary);"
+        )
+        src = replace_once!(
+          src,
+          "rb_array_len(VALUE a)\n{\n    RBIMPL_ASSERT_TYPE(a, RUBY_T_ARRAY);",
+          "rb_array_len(VALUE a)\n{\n    RBIMPL_ASSERT_TYPE(a, RUBY_T_ARRAY);\n    (void)RARRAY(a);"
+        )
+        src = replace_once!(
+          src,
+          "rb_array_const_ptr(VALUE a)\n{\n    RBIMPL_ASSERT_TYPE(a, RUBY_T_ARRAY);",
+          "rb_array_const_ptr(VALUE a)\n{\n    RBIMPL_ASSERT_TYPE(a, RUBY_T_ARRAY);\n    (void)RARRAY(a);"
+        )
+      end
+      File.write(hdr, src)
+      changed = true
+    end
+
+    changed
+  end
+
   def replace_once!(src, target, replacement)
     idx = src.index(target)
     raise "patch_slab_san: target not found:\n#{target}" unless idx
@@ -322,7 +454,7 @@ module PatchSlabSan
 end
 
 if __FILE__ == $PROGRAM_NAME
-  path = ARGV[0] || abort("Usage: #{$PROGRAM_NAME} <path/to/gc/default/default.c>")
+  path = ARGV[0] || abort("Usage: #{$PROGRAM_NAME} <path/to/ruby-root-or-gc/default/default.c>")
   changed = PatchSlabSan.apply!(path)
   puts changed ? "Patched #{path} with RUBY_FUZZ_SLAB_SAN" : "Already patched: #{path}"
 end

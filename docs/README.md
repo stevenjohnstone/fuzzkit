@@ -13,6 +13,7 @@ Deep-dive guides and README media assets:
 | [`xml_differential_fuzzing.md`](xml_differential_fuzzing.md) | Star-topology XML differential fuzzing (`Ox`, `Nokogiri`, `REXML` vs. `libexpat`). |
 | [`differential_fuzzing.md`](differential_fuzzing.md) | Prism vs. `parse.y` diffing, `ISeq#disasm` & ZJIT HIR equivalence, and `known_issues.yml`. |
 | [`cruby_stability.md`](cruby_stability.md) | Diagnosing and fixing non-determinism in CRuby fuzzing targets. |
+| [`slab_san.md`](slab_san.md) | CRuby-native `RUBY_FUZZ_SLAB_SAN` sanitizer: VWA intra-slab redzones, `xmalloc` canaries, and strict macro type assertions. |
 | [`fuzz_triage_cheatsheet.md`](fuzz_triage_cheatsheet.md) | Quick reference for triage, minimization, clustering, and bisection. |
 | [`triage_workflow.md`](triage_workflow.md) | Private triage inbox (`fuzzkit-triage`), AI transparency labels, and automated promotion to public findings. |
 

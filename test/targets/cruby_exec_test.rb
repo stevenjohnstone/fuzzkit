@@ -5,6 +5,7 @@ require_relative "../../runtime/topology"
 require_relative "../../runtime/corpus"
 require_relative "../../triage/lib/verify_profile"
 require_relative "../../triage/cluster"
+require_relative "../../harnesses/cruby/patch_slab_san"
 
 class CrubyExecTopologyTest < Minitest::Test
   def fuzz_root
@@ -94,6 +95,151 @@ class CrubyExecTopologyTest < Minitest::Test
       assert_equal 2, seeds.size
       assert seeds.any? { |_, body| body.include?("20 + 22") }
       assert seeds.any? { |_, body| body.include?("10.times") }
+    end
+  end
+end
+
+class PatchSlabSanTest < Minitest::Test
+  def create_mock_cruby_tree(root)
+    FileUtils.mkdir_p(File.join(root, "gc", "default"))
+    FileUtils.mkdir_p(File.join(root, "include", "ruby", "internal", "core"))
+
+    File.write(File.join(root, "gc", "default", "default.c"), <<~'C')
+      #ifndef CALC_EXACT_MALLOC_SIZE
+      # define CALC_EXACT_MALLOC_SIZE 0
+      #endif
+      #else
+      # ifndef RVALUE_OVERHEAD
+      #  define RVALUE_OVERHEAD 0
+      # endif
+      #endif
+      void heap_add_page(void) {
+          page->flags.body_zeroed = FALSE;
+
+          struct free_region *region = (struct free_region *)start;
+      }
+      void newobj_init(void) {
+          RBASIC(obj)->flags = flags;
+          *((VALUE *)&RBASIC(obj)->klass) = klass;
+      }
+      void gc_obj_free(void) {
+          bool freed = rb_gc_obj_free(objspace, obj);
+      }
+      void verify_internal_consistency_i(void) {
+                  if (gc_slot_live_object_p(objspace, obj)) {
+                      /* count objects */
+                  }
+      }
+      void gc_move(void) {
+          memset((void *)src, 0, src_slot_size);
+      }
+      struct malloc_obj_info { /* 4 words */
+          size_t size;
+      };
+      void objspace_malloc_prepare(void) {
+      #if CALC_EXACT_MALLOC_SIZE
+          size += sizeof(struct malloc_obj_info);
+      #endif
+      }
+      void objspace_malloc_fixup(void) {
+      #if CALC_EXACT_MALLOC_SIZE
+          {
+              struct malloc_obj_info *info = mem;
+              info->size = size;
+              mem = info + 1;
+          }
+      #endif
+      }
+      void rb_gc_impl_free(void) {
+          ptr = info;
+          old_size = info->size;
+      #endif
+          old_size = objspace_malloc_size(ptr);
+      }
+      void rb_gc_impl_realloc(void) {
+              struct malloc_obj_info *info = (struct malloc_obj_info *)ptr - 1;
+              new_size += sizeof(struct malloc_obj_info);
+              ptr = info;
+      #if CALC_EXACT_MALLOC_SIZE
+          {
+              struct malloc_obj_info *info = mem;
+              info->size = new_size;
+              mem = info + 1;
+          }
+      #endif
+      }
+    C
+
+    File.write(File.join(root, "include", "ruby", "internal", "core", "rstring.h"), <<~'C')
+      #define RSTRING(obj)            RBIMPL_CAST((struct RString *)(obj))
+      static inline char *
+      RSTRING_PTR(VALUE str)
+      {
+          char *ptr = RB_FL_TEST_RAW(str, RSTRING_NOEMBED) ? RSTRING(str)->as.heap.ptr : RSTRING(str)->as.embed.ary;
+          return ptr;
+      }
+      static inline char *
+      RSTRING_END(VALUE str)
+      {
+          char *ptr = RB_FL_TEST_RAW(str, RSTRING_NOEMBED) ? RSTRING(str)->as.heap.ptr : RSTRING(str)->as.embed.ary;
+          return ptr;
+      }
+    C
+
+    File.write(File.join(root, "include", "ruby", "internal", "core", "rarray.h"), <<~'C')
+      #define RARRAY(obj)            RBIMPL_CAST((struct RArray *)(obj))
+      static inline rb_len_t
+      RARRAY_EMBED_LEN(VALUE ary)
+      {
+          RBIMPL_ASSERT_TYPE(ary, RUBY_T_ARRAY);
+          return 0;
+      }
+      static inline rb_len_t
+      rb_array_len(VALUE a)
+      {
+          RBIMPL_ASSERT_TYPE(a, RUBY_T_ARRAY);
+          return 0;
+      }
+      static inline const VALUE *
+      rb_array_const_ptr(VALUE a)
+      {
+          RBIMPL_ASSERT_TYPE(a, RUBY_T_ARRAY);
+          return 0;
+      }
+    C
+
+    File.write(File.join(root, "include", "ruby", "internal", "core", "rtypeddata.h"), <<~'C')
+      #define RTYPEDDATA(obj)              RBIMPL_CAST((struct RTypedData *)(obj))
+    C
+  end
+
+  def test_apply_patches_default_c_and_type_check_headers_idempotently
+    Dir.mktmpdir do |dir|
+      create_mock_cruby_tree(dir)
+      default_c = File.join(dir, "gc", "default", "default.c")
+
+      assert_equal true, PatchSlabSan.apply!(default_c)
+      assert_equal false, PatchSlabSan.apply!(default_c)
+      assert_equal false, PatchSlabSan.apply!(dir)
+
+      c_src = File.read(default_c)
+      assert_includes c_src, "rb_slab_san_type_fail("
+      assert_includes c_src, "slab_san_stamp_rvalue("
+      assert_includes c_src, "xmalloc_san_check("
+
+      rstring_h = File.read(File.join(dir, "include", "ruby", "internal", "core", "rstring.h"))
+      assert_includes rstring_h, "rbimpl_slab_san_rstring("
+      assert_includes rstring_h, "SLAB_SAN_TYPE_CHECK"
+      assert_includes rstring_h, "RSTRING_PTR(VALUE str)\n{\n    (void)RSTRING(str);"
+      assert_includes rstring_h, "RSTRING_END(VALUE str)\n{\n    (void)RSTRING(str);"
+
+      rarray_h = File.read(File.join(dir, "include", "ruby", "internal", "core", "rarray.h"))
+      assert_includes rarray_h, "rbimpl_slab_san_rarray("
+      assert_includes rarray_h, "rb_array_len(VALUE a)\n{\n    RBIMPL_ASSERT_TYPE(a, RUBY_T_ARRAY);\n    (void)RARRAY(a);"
+
+      rtypeddata_h = File.read(File.join(dir, "include", "ruby", "internal", "core", "rtypeddata.h"))
+      assert_includes rtypeddata_h, "rbimpl_slab_san_rtypeddata("
+      assert_includes rtypeddata_h, "RUBY_T_DATA"
     end
   end
 end

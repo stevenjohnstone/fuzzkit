@@ -500,10 +500,11 @@ trap - EXIT
 
 # Extract arch-specific include dir and expanded link libraries from CRuby's build.
 ARCH_INC_DIR="$(find "$CRUBY_BUILD_ROOT/.ext/include" -maxdepth 1 -mindepth 1 -type d 2>/dev/null | head -n 1 || true)"
-RUBY_LINK_LIBS="$(/usr/local/bin/ruby --disable=gems -r"$CRUBY_BUILD_ROOT/rbconfig" -e '
-  cfg = RbConfig::CONFIG
-  puts [cfg["MAINLIBS"], cfg["LIBS"]].compact.join(" ")
-')"
+RUBY_LINK_LIBS="$(/usr/local/bin/ruby --disable=gems -e '
+  src = File.read(ARGV[0])
+  vals = %w[MAINLIBS LIBS].filter_map { |k| src[/CONFIG\["#{k}"\]\s*=\s*"([^"]*)"/, 1] }
+  puts vals.join(" ")
+' "$CRUBY_BUILD_ROOT/rbconfig.rb")"
 EXTLIBS=""
 if [ -f "$CRUBY_BUILD_ROOT/exts.mk" ]; then
   EXTLIBS="$(make -s -C "$CRUBY_BUILD_ROOT" -f exts.mk -f - _pf_extlibs <<< '_pf_extlibs: ; @echo $(EXTLIBS)' 2>/dev/null || true)"
