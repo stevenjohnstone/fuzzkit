@@ -8,7 +8,8 @@
  *
  * Environment variables:
  *   FUZZ_CRUBY_ENGINE=interp|yjit|zjit   Engine mode (default: interp)
- *   FUZZ_CRUBY_JIT_DIFF=yjit|zjit        Fork-snapshot differential oracle (interp vs YJIT/ZJIT)
+ *   FUZZ_CRUBY_JIT_DIFF=yjit|zjit|peephole|compile_opts|tailcall
+ *                                        Fork-snapshot behavioral differential oracle
  *   FUZZ_CRUBY_MAX_OPS=<N>               Call/back-edge budget (default: 5000)
  *   FUZZ_CRUBY_TIMEOUT_MS=<N>            ITIMER_VIRTUAL budget in ms (default: 200)
  *   FUZZ_CRUBY_GC_VERIFY=1|2             1: GC.auto_compact + compact + verify_internal_consistency; 2: + verify_compaction_references
@@ -606,7 +607,7 @@ cruby_jit_diff_source_noisy(const char *code, size_t len)
     "system", "exec", "sleep", "IO", "File", "Dir", "Socket",
     "STDIN", "STDOUT", "STDERR", "ENV", "caller", "backtrace",
     "TracePoint", "Signal", "at_exit", "exit", "abort", "Binding",
-    "PID", "PROCESS_ID",
+    "PID", "PROCESS_ID", "hash",
     NULL
   };
   if (len == 0 || memchr(code, '\0', len) != NULL) return 1;
@@ -632,7 +633,7 @@ cruby_jit_diff_source_noisy(const char *code, size_t len)
 struct jit_diff_call_ctx {
   const char *code;
   size_t code_len;
-  int jit_mode; /* 0 = interp, 1 = yjit, 2 = zjit */
+  int jit_mode; /* 0 = interp, 1 = yjit, 2 = zjit, 3 = peephole_off, 4 = compile_opts_off, 5 = tailcall_on */
 };
 
 static VALUE
@@ -643,6 +644,9 @@ jit_diff_call_body(VALUE arg)
   VALUE mode_sym = Qnil;
   if (c->jit_mode == 1) mode_sym = ID2SYM(rb_intern("yjit"));
   else if (c->jit_mode == 2) mode_sym = ID2SYM(rb_intern("zjit"));
+  else if (c->jit_mode == 3) mode_sym = ID2SYM(rb_intern("peephole_off"));
+  else if (c->jit_mode == 4) mode_sym = ID2SYM(rb_intern("compile_opts_off"));
+  else if (c->jit_mode == 5) mode_sym = ID2SYM(rb_intern("tailcall_on"));
   return rb_funcall(g_jit_diff_mod, g_jit_diff_run_id, 2, code_str, mode_sym);
 }
 
@@ -787,6 +791,9 @@ main(int argc, char **argv)
   int jit_diff_mode = 0;
   if (jit_diff && strcmp(jit_diff, "yjit") == 0) jit_diff_mode = 1;
   else if (jit_diff && strcmp(jit_diff, "zjit") == 0) jit_diff_mode = 2;
+  else if (jit_diff && strcmp(jit_diff, "peephole") == 0) jit_diff_mode = 3;
+  else if (jit_diff && strcmp(jit_diff, "compile_opts") == 0) jit_diff_mode = 4;
+  else if (jit_diff && strcmp(jit_diff, "tailcall") == 0) jit_diff_mode = 5;
   long max_ops = env_long("FUZZ_CRUBY_MAX_OPS", 5000);
   long timeout_ms = env_long("FUZZ_CRUBY_TIMEOUT_MS", 200);
   long gc_verify = env_long("FUZZ_CRUBY_GC_VERIFY", 0);
@@ -1071,6 +1078,13 @@ main(int argc, char **argv)
         "    $stderr = Out.new\n"
         "    RubyVM::YJIT.enable if jit_sym == :yjit\n"
         "    RubyVM::ZJIT.enable if jit_sym == :zjit\n"
+        "    if jit_sym == :peephole_off\n"
+        "      RubyVM::InstructionSequence.compile_option = { peephole_optimization: false }\n"
+        "    elsif jit_sym == :compile_opts_off\n"
+        "      RubyVM::InstructionSequence.compile_option = { peephole_optimization: false, specialized_instruction: false, inline_const_cache: false, operands_unification: false }\n"
+        "    elsif jit_sym == :tailcall_on\n"
+        "      RubyVM::InstructionSequence.compile_option = { tailcall_optimization: true }\n"
+        "    end\n"
         "    res = begin\n"
         "      fn = Object.new\n"
         "      fn.instance_eval(\"def __fuzz_run\\n#{code}\\nend\", 'fuzz.rb', 1)\n"
