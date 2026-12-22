@@ -196,6 +196,45 @@ class PatchSlabSanTest < Minitest::Test
           heap_page_body_free(page->body, page->arena);
           free(page);
       }
+      void gc_mark(void) {
+          if (gc_skip_foreign_object_p(objspace, obj)) {
+              return;
+          }
+      }
+      void rb_gc_impl_writebarrier(void *objspace_ptr, VALUE a, VALUE b) {
+          if (RB_UNLIKELY(RB_FL_TEST_RAW(a, RUBY_FL_SHAREABLE)) &&
+                  !RB_FL_TEST_RAW(b, RUBY_FL_SHAREABLE)) {
+              GC_ASSERT(!gc_foreign_object_p(objspace, b));
+              struct heap_page *bpage = GET_HEAP_PAGE(b);
+              if (!_MARKED_IN_BITMAP(bpage->shref_bits, bpage, b)) {
+                  _MARK_IN_BITMAP(bpage->shref_bits, bpage, b);
+                  bpage->flags.has_shref_objects = TRUE;
+              }
+          }
+          else {
+              GC_ASSERT((!gc_foreign_object_p(objspace, a)) || RB_FL_TEST_RAW(a, RUBY_FL_SHAREABLE));
+              GC_ASSERT((!gc_foreign_object_p(objspace, b)) || RB_FL_TEST_RAW(b, RUBY_FL_SHAREABLE));
+          }
+      }
+      void
+      rb_gc_impl_obj_became_shareable(void *objspace_ptr, VALUE obj)
+      {
+          /* An object becomes shareable on its owner thread, so this page update is
+           * single-writer. */
+          struct heap_page *page = GET_HEAP_PAGE(obj);
+      }
+      void rb_gc_impl_writebarrier_unprotect(void *objspace_ptr, VALUE obj) {
+          GC_ASSERT(!RB_FL_TEST_RAW(obj, RUBY_FL_SHAREABLE));
+
+          if (RVALUE_WB_UNPROTECTED(objspace, obj)) {
+              return;
+          }
+      }
+      void rb_gc_impl_writebarrier_remember(void *objspace_ptr, VALUE obj) {
+          if (RB_LIKELY(!gc_foreign_object_p(objspace, obj))) {
+              gc_report(1, objspace, "rb_gc_writebarrier_remember: %s\n", rb_obj_info(obj));
+          }
+      }
       struct malloc_obj_info { /* 4 words */
           size_t size;
       };
@@ -309,6 +348,10 @@ class PatchSlabSanTest < Minitest::Test
       assert_includes c_src, "slab_san_quarantine_slot(sweep_page, vp, slot_size);"
       assert_includes c_src, "slab_san_release_quarantined_slot(sweep_page, vp, slot_size);"
       assert_includes c_src, "slab_san_check_quarantined_slot(GET_HEAP_PAGE(obj), obj, stride, \"verify_internal_consistency\");"
+      assert_includes c_src, "Ractor ownership violation (local gc_mark)"
+      assert_includes c_src, "Ractor ownership violation (writebarrier_unprotect)"
+      assert_includes c_src, "Ractor ownership violation (writebarrier_remember)"
+      assert_includes c_src, "Ractor ownership violation (obj_became_shareable)"
 
       rstring_h = File.read(File.join(dir, "include", "ruby", "internal", "core", "rstring.h"))
       assert_includes rstring_h, "rbimpl_slab_san_rstring("

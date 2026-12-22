@@ -13,6 +13,9 @@
 #   4. RVALUE slot quarantine (per-page quarantine_bits bitmap + 0xDB body
 #      poisoning + write-after-free verification on next sweep & GC.verify;
 #      disable via -DSLAB_SAN_QUARANTINE=0).
+#   5. Ractor ownership checks across write barriers (writebarrier,
+#      writebarrier_unprotect, writebarrier_remember, obj_became_shareable)
+#      and local GC marking (disable via -DSLAB_SAN_RACTOR_CHECK=0).
 #
 # Zero ASan FakeStack, zero arm64 coroutine/Ractor stack conflicts, 100%
 # compatible with CRuby's conservative GC, compaction, YJIT, and ZJIT.
@@ -215,6 +218,9 @@ module PatchSlabSan
         #if defined(RUBY_FUZZ_SLAB_SAN) && !GC_DEBUG
         # ifndef SLAB_SAN_QUARANTINE
         #  define SLAB_SAN_QUARANTINE 1
+        # endif
+        # ifndef SLAB_SAN_RACTOR_CHECK
+        #  define SLAB_SAN_RACTOR_CHECK 1
         # endif
         # if SLAB_SAN_QUARANTINE
             bits_t quarantine_bits[HEAP_PAGE_BITMAP_LIMIT];
@@ -436,6 +442,158 @@ module PatchSlabSan
         #endif
             heap_page_body_free(page->body, page->arena);
             free(page);
+      C
+    )
+
+    # 5d. Stage 3: Ractor ownership checks in local gc_mark() and write barriers
+    src = replace_once!(
+      src,
+      "    if (gc_skip_foreign_object_p(objspace, obj)) {\n        return;\n    }",
+      <<~'C'.chomp
+            if (gc_skip_foreign_object_p(objspace, obj)) {
+        #if defined(RUBY_FUZZ_SLAB_SAN) && !GC_DEBUG && SLAB_SAN_RACTOR_CHECK
+                if (!global_objspace->during_absorb &&
+                    !RB_FL_TEST_RAW(obj, RUBY_FL_SHAREABLE) &&
+                    obj != rb_gc_vm_top_self() &&
+                    !MARKED_IN_BITMAP(GET_HEAP_SHREF_BITS(obj), obj)) {
+                    VALUE parent = objspace->rgengc.parent_object;
+                    if (!UNDEF_P(parent) && parent != Qfalse &&
+                        !RB_SPECIAL_CONST_P(parent) &&
+                        !RB_FL_TEST_RAW(parent, RUBY_FL_SHAREABLE)) {
+                        rb_bug("[slab-san] Ractor ownership violation (local gc_mark): "
+                               "unshareable %p (type=%d, objspace=%p) -> foreign unshareable %p (type=%d, owner=%p)",
+                               (void *)parent, (int)BUILTIN_TYPE(parent), (void *)objspace,
+                               (void *)obj, (int)BUILTIN_TYPE(obj), (void *)GET_HEAP_OBJSPACE(obj));
+                    }
+                }
+        #endif
+                return;
+            }
+      C
+    )
+
+    src = replace_once!(
+      src,
+      "    if (RB_UNLIKELY(RB_FL_TEST_RAW(a, RUBY_FL_SHAREABLE)) &&\n" \
+      "            !RB_FL_TEST_RAW(b, RUBY_FL_SHAREABLE)) {\n" \
+      "        GC_ASSERT(!gc_foreign_object_p(objspace, b));\n" \
+      "        struct heap_page *bpage = GET_HEAP_PAGE(b);\n" \
+      "        if (!_MARKED_IN_BITMAP(bpage->shref_bits, bpage, b)) {\n" \
+      "            _MARK_IN_BITMAP(bpage->shref_bits, bpage, b);\n" \
+      "            bpage->flags.has_shref_objects = TRUE;\n" \
+      "        }\n" \
+      "    }\n" \
+      "    else {\n" \
+      "        GC_ASSERT((!gc_foreign_object_p(objspace, a)) || RB_FL_TEST_RAW(a, RUBY_FL_SHAREABLE));\n" \
+      "        GC_ASSERT((!gc_foreign_object_p(objspace, b)) || RB_FL_TEST_RAW(b, RUBY_FL_SHAREABLE));\n" \
+      "    }",
+      <<~'C'.chomp
+            if (RB_UNLIKELY(RB_FL_TEST_RAW(a, RUBY_FL_SHAREABLE)) &&
+                    !RB_FL_TEST_RAW(b, RUBY_FL_SHAREABLE)) {
+                GC_ASSERT(!gc_foreign_object_p(objspace, b));
+        #if defined(RUBY_FUZZ_SLAB_SAN) && !GC_DEBUG && SLAB_SAN_RACTOR_CHECK
+                if (RB_UNLIKELY(!rb_gc_single_objspace_p() && !global_objspace->during_absorb &&
+                                gc_foreign_object_p(objspace, b))) {
+                    rb_bug("[slab-san] Ractor ownership violation (writebarrier s->u): "
+                           "foreign unshareable child %p (type=%d, owner=%p, current=%p, parent=%p)",
+                           (void *)b, (int)BUILTIN_TYPE(b), (void *)GET_HEAP_OBJSPACE(b),
+                           (void *)objspace, (void *)a);
+                }
+        #endif
+                struct heap_page *bpage = GET_HEAP_PAGE(b);
+                if (!_MARKED_IN_BITMAP(bpage->shref_bits, bpage, b)) {
+                    _MARK_IN_BITMAP(bpage->shref_bits, bpage, b);
+                    bpage->flags.has_shref_objects = TRUE;
+                }
+            }
+            else {
+                GC_ASSERT((!gc_foreign_object_p(objspace, a)) || RB_FL_TEST_RAW(a, RUBY_FL_SHAREABLE));
+                GC_ASSERT((!gc_foreign_object_p(objspace, b)) || RB_FL_TEST_RAW(b, RUBY_FL_SHAREABLE));
+        #if defined(RUBY_FUZZ_SLAB_SAN) && !GC_DEBUG && SLAB_SAN_RACTOR_CHECK
+                if (RB_UNLIKELY(!rb_gc_single_objspace_p() && !global_objspace->during_absorb)) {
+                    if (RB_UNLIKELY(gc_foreign_object_p(objspace, a) && !RB_FL_TEST_RAW(a, RUBY_FL_SHAREABLE))) {
+                        rb_bug("[slab-san] Ractor ownership violation (writebarrier parent): "
+                               "foreign unshareable parent %p (type=%d, owner=%p, current=%p, child=%p)",
+                               (void *)a, (int)BUILTIN_TYPE(a), (void *)GET_HEAP_OBJSPACE(a),
+                               (void *)objspace, (void *)b);
+                    }
+                    if (RB_UNLIKELY(gc_foreign_object_p(objspace, b) && !RB_FL_TEST_RAW(b, RUBY_FL_SHAREABLE) &&
+                                    b != rb_gc_vm_top_self() && !MARKED_IN_BITMAP(GET_HEAP_SHREF_BITS(b), b))) {
+                        rb_bug("[slab-san] Ractor ownership violation (writebarrier child): "
+                               "foreign unshareable child %p (type=%d, owner=%p, current=%p, parent=%p)",
+                               (void *)b, (int)BUILTIN_TYPE(b), (void *)GET_HEAP_OBJSPACE(b),
+                               (void *)objspace, (void *)a);
+                    }
+                }
+        #endif
+            }
+      C
+    )
+
+    src = replace_once!(
+      src,
+      "void\nrb_gc_impl_obj_became_shareable(void *objspace_ptr, VALUE obj)\n{\n" \
+      "    /* An object becomes shareable on its owner thread, so this page update is\n" \
+      "     * single-writer. */\n" \
+      "    struct heap_page *page = GET_HEAP_PAGE(obj);",
+      <<~'C'.chomp
+        void
+        rb_gc_impl_obj_became_shareable(void *objspace_ptr, VALUE obj)
+        {
+            /* An object becomes shareable on its owner thread, so this page update is
+             * single-writer. */
+            struct heap_page *page = GET_HEAP_PAGE(obj);
+        #if defined(RUBY_FUZZ_SLAB_SAN) && !GC_DEBUG && SLAB_SAN_RACTOR_CHECK
+            rb_objspace_t *objspace = objspace_ptr;
+            if (RB_UNLIKELY(!rb_gc_single_objspace_p() && !global_objspace->during_absorb &&
+                            page->objspace != objspace)) {
+                rb_bug("[slab-san] Ractor ownership violation (obj_became_shareable): "
+                       "foreign object %p (type=%d, owner=%p, current=%p)",
+                       (void *)obj, (int)BUILTIN_TYPE(obj), (void *)page->objspace, (void *)objspace);
+            }
+        #endif
+      C
+    )
+
+    src = replace_once!(
+      src,
+      "    GC_ASSERT(!RB_FL_TEST_RAW(obj, RUBY_FL_SHAREABLE));\n\n    if (RVALUE_WB_UNPROTECTED(objspace, obj)) {",
+      <<~'C'.chomp
+            GC_ASSERT(!RB_FL_TEST_RAW(obj, RUBY_FL_SHAREABLE));
+        #if defined(RUBY_FUZZ_SLAB_SAN) && !GC_DEBUG && SLAB_SAN_RACTOR_CHECK
+            if (RB_UNLIKELY(!rb_gc_single_objspace_p() && !global_objspace->during_absorb)) {
+                if (RB_UNLIKELY(RB_FL_TEST_RAW(obj, RUBY_FL_SHAREABLE))) {
+                    rb_bug("[slab-san] Ractor ownership violation (writebarrier_unprotect): "
+                           "shareable object %p (type=%d, objspace=%p)",
+                           (void *)obj, (int)BUILTIN_TYPE(obj), (void *)objspace);
+                }
+                if (RB_UNLIKELY(gc_foreign_object_p(objspace, obj))) {
+                    rb_bug("[slab-san] Ractor ownership violation (writebarrier_unprotect): "
+                           "foreign object %p (type=%d, owner=%p, current=%p)",
+                           (void *)obj, (int)BUILTIN_TYPE(obj), (void *)GET_HEAP_OBJSPACE(obj), (void *)objspace);
+                }
+            }
+        #endif
+
+            if (RVALUE_WB_UNPROTECTED(objspace, obj)) {
+      C
+    )
+
+    src = replace_once!(
+      src,
+      "    if (RB_LIKELY(!gc_foreign_object_p(objspace, obj))) {\n" \
+      "        gc_report(1, objspace, \"rb_gc_writebarrier_remember: %s\\n\", rb_obj_info(obj));",
+      <<~'C'.chomp
+        #if defined(RUBY_FUZZ_SLAB_SAN) && !GC_DEBUG && SLAB_SAN_RACTOR_CHECK
+            if (RB_UNLIKELY(!rb_gc_single_objspace_p() && !global_objspace->during_absorb &&
+                            gc_foreign_object_p(objspace, obj) && !RB_FL_TEST_RAW(obj, RUBY_FL_SHAREABLE))) {
+                rb_bug("[slab-san] Ractor ownership violation (writebarrier_remember): "
+                       "foreign unshareable object %p (type=%d, owner=%p, current=%p)",
+                       (void *)obj, (int)BUILTIN_TYPE(obj), (void *)GET_HEAP_OBJSPACE(obj), (void *)objspace);
+            }
+        #endif
+            if (RB_LIKELY(!gc_foreign_object_p(objspace, obj))) {
+                gc_report(1, objspace, "rb_gc_writebarrier_remember: %s\n", rb_obj_info(obj));
       C
     )
 

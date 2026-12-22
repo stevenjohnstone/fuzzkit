@@ -136,11 +136,22 @@ Combined with Check #3 and ASan poisoning:
 
 ---
 
-## Planned Checks (Roadmap — Issue #5)
+### 5. Ractor Ownership Checks (`gc/default/default.c`)
 
-### 5. Ractor Ownership Checks *(planned)*
+CRuby 4.1's per-Ractor GC assigns each `struct heap_page` to an owning `rb_objspace_t` (`GET_HEAP_OBJSPACE(obj)`). Under `RUBY_FUZZ_SLAB_SAN` (gated off during single-objspace mode and `global_objspace->during_absorb`), five hot GC boundaries enforce ownership invariants unconditionally (even without `RGENGC_CHECK_MODE`):
 
-CRuby 4.1's per-Ractor GC assigns each `struct heap_page` to an `rb_objspace_t`. Checking `GET_HEAP_PAGE(obj)->objspace == current_ractor->objspace || FL_TEST_RAW(obj, FL_SHAREABLE)` at write barriers (`rb_gc_writebarrier*`), local GC marking, and mutation entrypoints (gated off during STW / global GC / VM barriers) catches cross-Ractor unshareable object leaks at the exact point of creation or mutation.
+| Hook | Invariant enforced |
+| :--- | :--- |
+| `rb_gc_impl_writebarrier()` | `s -> u` child must belong to current objspace; non-`s -> u` parent/child must not be foreign unshareable (exempting `rb_gc_vm_top_self()` and recorded `shref_bits`). |
+| `rb_gc_impl_writebarrier_unprotect()` | Target must be unshareable and owned by current objspace (prevents lock-free cross-Ractor bitmap corruption). |
+| `rb_gc_impl_writebarrier_remember()` | Target must not be a foreign unshareable object. |
+| `rb_gc_impl_obj_became_shareable()` | Page update must occur on the object's owning objspace. |
+| `gc_mark()` (local GC) | Unshareable parent must never reference a foreign unshareable child lacking `shref_bits` (live runtime enforcement of `check_children_i()`'s containment check). |
+
+Any violation aborts immediately with:
+```text
+[slab-san] Ractor ownership violation (<where>): ... (owner=0x..., current=0x...)
+```
 
 ---
 
@@ -165,6 +176,7 @@ make -j btest BTEST_OPTS="-j8"
 | `-DRUBY_FUZZ_SLAB_SAN` | — | Enables all implemented slab-san checks. |
 | `-DSLAB_SAN_TYPE_CHECK=0` | `1` | Disables `RSTRING`/`RARRAY`/`RTYPEDDATA` macro assertions while keeping VWA + `xmalloc` canaries. |
 | `-DSLAB_SAN_QUARANTINE=0` | `1` | Disables 1-cycle `RVALUE` slot quarantine while keeping redzones and type assertions. |
+| `-DSLAB_SAN_RACTOR_CHECK=0` | `1` | Disables Ractor ownership checks across write barriers and local GC marking. |
 | `#define SLAB_SAN_NO_TYPE_CHECK` | unset | Per-translation-unit opt-out for internal files that intentionally cast raw slots. |
 
 ### Tests
@@ -183,6 +195,6 @@ Because `[slab-san]` catches memory errors before they corrupt unrelated state, 
 | **`xmalloc` OOB / double-free / UAF** | Build upstream with `-fsanitize=address` and run with `ASAN_OPTIONS=detect_leaks=0:detect_stack_use_after_return=0` (disabling FakeStack avoids conservative-GC false positives). Because `ruby_xmalloc` delegates to `malloc`/`free`, ASan reproduces exact 1-byte OOBs, double-frees, and UAFs directly. |
 | **VWA intra-slab `RVALUE` OOB** | ASan is blind to intra-slab writes, so spray neighboring objects in the **same VWA size pool** around the triggering object (e.g. `1000.times { ... }`), then run `GC.start` / `GC.verify_internal_consistency` or inspect the neighbors. Overwriting the adjacent slot's `RBasic::flags`/`klass` turns the overflow into a deterministic `SIGSEGV` or `[BUG]` on stock Ruby. |
 | **`RVALUE` quarantine (UAF / WAF)** | Insert `GC.start` (or `GC.compact` / `GC.stress = true`) plus same-pool allocation churn (`1000.times { "A" * 40 }`) between the free and the stale use so the freed slot is overwritten with a different type or payload before dereference. |
-| **Ractor ownership** *(planned)* | Build upstream with `-DVM_CHECK_MODE=1` (or `-DRUBY_DEBUG=1`) and run concurrent mutation + `GC.start` from both Ractors in a loop to turn the cross-Ractor leak into a deterministic `SIGSEGV` or `VM_ASSERT`. |
+| **Ractor ownership** | Build upstream with `-DVM_CHECK_MODE=1` (or `-DRUBY_DEBUG=1`) and run concurrent mutation + `GC.start` from both Ractors in a loop to turn the cross-Ractor leak into a deterministic `SIGSEGV` or `VM_ASSERT`. |
 
 In all cases, the `[slab-san]` diagnostic provides the exact `file:line`, `builtin_type`/`flags`, or `user_size` and corrupted byte offset to include alongside the upstream reproducer.
