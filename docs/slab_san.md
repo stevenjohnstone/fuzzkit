@@ -12,7 +12,7 @@ It is designed for **arm64**, **Ractors**, **Fibers**, **GC compaction**, **YJIT
 2. **ASan conflicts with CRuby's runtime on arm64 & Ractors**: ASan's `detect_stack_use_after_return` (FakeStack) and coroutine stack switching conflict with CRuby's conservative C-stack scanner and Fiber/Ractor M:N stacks.
 3. **Silent type confusion doesn't always fault**: Passing a `T_ARRAY` to `RSTRING_LEN()` or `RSTRING_PTR()` reads `RArray` fields as `RString` fields — valid heap memory, so neither the OS nor ASan flags it unless a pointer happens to be invalid.
 
-`RUBY_FUZZ_SLAB_SAN` pairs with UBSan and `-DVM_CHECK_MODE=1` (as in `fuzz.cruby.slabsan` in [`campaigns/cruby.rb`](../campaigns/cruby.rb)) with ~99.97% AFL++ stability and zero FakeStack overhead.
+`RUBY_FUZZ_SLAB_SAN` works both standalone (paired with UBSan + `-DVM_CHECK_MODE=1` in `fuzz.cruby.slabsan`) and **stacked with AddressSanitizer** (in `fuzz.cruby.sand`), where it conditionally poisons both the 16-byte `RVALUE_OVERHEAD` slab redzones and the 16-byte `ruby_xmalloc` head/tail redzones via ASan's `asan_poison_memory_region()` / `asan_unpoison_memory_region()`. This closes ASan's intra-slab blind spot for **reads as well as writes**.
 
 ---
 
@@ -40,7 +40,12 @@ VWA Heap Page (e.g. 80B size pool -> 80B payload + 16B redzone = 96B stride)
   - `gc_move()` — clears only `src_slot_size - RVALUE_OVERHEAD` and re-stamps the vacated source slot during compaction.
 - **Verify**:
   - `gc_obj_free()` — checks the canary before freeing any object.
+  - `gc_move()` — checks `src`'s canary, copies only `MIN(src_slot_size, slot_size) - RVALUE_OVERHEAD`, and clears only `src_slot_size - RVALUE_OVERHEAD`.
   - `verify_internal_consistency_i()` — checks the canary on every live object during `GC.verify_internal_consistency` (run after every fuzz input when `FUZZ_CRUBY_GC_VERIFY=1`).
+- **Conditional ASan poisoning** (active automatically when built with `-fsanitize=address`):
+  - `heap_add_page()` and `slab_san_stamp_rvalue()` poison every slot's 16-byte `RVALUE_OVERHEAD` via `asan_poison_memory_region(ov, RVALUE_OVERHEAD)`, giving every VWA slab page a `00 00 00 00 00 f7 f7` ASan shadow pattern so even a 1-byte intra-slab **OOB read** faults immediately with `AddressSanitizer: use-after-poison`.
+  - `slab_san_check_rvalue()` temporarily unpoisons `ov`, checks the canary, and re-poisons `ov`.
+  - `heap_page_free()` unpoisons the full `HEAP_PAGE_SIZE` before returning the page to the page pool / OS.
 
 Any intra-slab overwrite past the end of an embedded `RString`, `RArray`, `RStruct`, or embedded `RTypedData` immediately aborts with:
 ```text
@@ -73,7 +78,7 @@ struct malloc_obj_info |                                     exact tail redzone
 | `rb_gc_impl_free()` | Runs `xmalloc_san_check()`, flips magic to `FREED_MAGIC ^ user_ptr`, and poisons the entire `user_size` payload with `0xDF` before `free()`. |
 
 **Catches:**
-- **Exact heap OOB writes** (even 1 byte past `user_size`, regardless of allocator size-class rounding).
+- **Exact heap OOB writes** (even 1 byte past `user_size`, regardless of allocator size-class rounding) — and **exact 1-byte head/tail OOB reads** when built with `-fsanitize=address` (both `struct malloc_obj_info` and the 16-byte `0xCD` tail are ASan-poisoned on stamp and unpoisoned on check).
 - **Double-free** (`magic == FREED_MAGIC ^ user_ptr`).
 - **Head underflow / invalid free** (`magic != LIVE_MAGIC ^ user_ptr` or corrupted `size`).
 - **Use-after-free reads** (dereferencing poisoned `0xDFDFDFDFDFDFDFDF` pointers).

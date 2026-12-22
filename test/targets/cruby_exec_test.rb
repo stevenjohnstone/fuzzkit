@@ -131,7 +131,25 @@ class PatchSlabSanTest < Minitest::Test
                   }
       }
       void gc_move(void) {
+          /* Move the object */
+          memcpy((void *)dest, (void *)src, MIN(src_slot_size, slot_size));
+
+          if (src_slot_size != slot_size) {
+              rb_gc_obj_changed_slot_size(dest, slot_size - RVALUE_OVERHEAD);
+          }
+
+          if (RVALUE_OVERHEAD > 0) {
+              void *dest_overhead = (void *)(((uintptr_t)dest) + slot_size - RVALUE_OVERHEAD);
+              void *src_overhead = (void *)(((uintptr_t)src) + src_slot_size - RVALUE_OVERHEAD);
+
+              memcpy(dest_overhead, src_overhead, RVALUE_OVERHEAD);
+          }
+
           memset((void *)src, 0, src_slot_size);
+      }
+      void heap_page_free(void) {
+          heap_page_body_free(page->body, page->arena);
+          free(page);
       }
       struct malloc_obj_info { /* 4 words */
           size_t size;
@@ -238,6 +256,10 @@ class PatchSlabSanTest < Minitest::Test
       assert_includes c_src, "rb_slab_san_type_fail("
       assert_includes c_src, "slab_san_stamp_rvalue("
       assert_includes c_src, "xmalloc_san_check("
+      assert_includes c_src, "asan_poison_memory_region(ov, RVALUE_OVERHEAD)"
+      assert_includes c_src, "asan_poison_memory_region(tail, XMALLOC_SAN_TAIL_RZ)"
+      assert_includes c_src, "asan_unpoison_memory_region(page->body, HEAP_PAGE_SIZE, false)"
+      assert_includes c_src, "memcpy((void *)dest, (void *)src, MIN(src_slot_size, slot_size) - RVALUE_OVERHEAD);"
 
       rstring_h = File.read(File.join(dir, "include", "ruby", "internal", "core", "rstring.h"))
       assert_includes rstring_h, "rbimpl_slab_san_rstring("

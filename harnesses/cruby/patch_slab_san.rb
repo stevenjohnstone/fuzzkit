@@ -96,18 +96,24 @@ module PatchSlabSan
         slab_san_stamp_rvalue(VALUE obj)
         {
             struct rvalue_overhead *ov = GET_RVALUE_OVERHEAD(obj);
+            asan_unpoison_memory_region(ov, RVALUE_OVERHEAD, false);
             ov->canary_lo = SLAB_SAN_CANARY_LO;
             ov->canary_hi = SLAB_SAN_CANARY_HI;
+            asan_poison_memory_region(ov, RVALUE_OVERHEAD);
         }
         static inline void
         slab_san_check_rvalue(VALUE obj, const char *where)
         {
             const struct rvalue_overhead *ov = GET_RVALUE_OVERHEAD(obj);
-            if (RB_UNLIKELY(ov->canary_lo != SLAB_SAN_CANARY_LO || ov->canary_hi != SLAB_SAN_CANARY_HI)) {
+            asan_unpoison_memory_region(ov, RVALUE_OVERHEAD, false);
+            uint64_t lo = ov->canary_lo;
+            uint64_t hi = ov->canary_hi;
+            asan_poison_memory_region(ov, RVALUE_OVERHEAD);
+            if (RB_UNLIKELY(lo != SLAB_SAN_CANARY_LO || hi != SLAB_SAN_CANARY_HI)) {
                 rb_bug("[slab-san] RVALUE intra-slab OOB write detected (%s) on %p (type=%d, slot=%zu): "
                        "lo=0x%016"PRIx64" hi=0x%016"PRIx64,
                        where, (void *)obj, (int)BUILTIN_TYPE(obj), rb_gc_impl_obj_slot_size(obj),
-                       ov->canary_lo, ov->canary_hi);
+                       lo, hi);
             }
         }
         RBIMPL_SYMBOL_EXPORT_BEGIN()
@@ -143,8 +149,10 @@ module PatchSlabSan
         #if defined(RUBY_FUZZ_SLAB_SAN) && !GC_DEBUG
             for (uintptr_t p = start; p < slots_end; p += heap->slot_size) {
                 struct rvalue_overhead *ov = (struct rvalue_overhead *)(p + (heap->slot_size - RVALUE_OVERHEAD));
+                asan_unpoison_memory_region(ov, RVALUE_OVERHEAD, false);
                 ov->canary_lo = SLAB_SAN_CANARY_LO;
                 ov->canary_hi = SLAB_SAN_CANARY_HI;
+                asan_poison_memory_region(ov, RVALUE_OVERHEAD);
             }
         #endif
 
@@ -190,17 +198,60 @@ module PatchSlabSan
       C
     )
 
-    # 5b. Preserve RVALUE canary when gc_move() clears the old source slot
+    # 5b. Keep RVALUE_OVERHEAD poisoned & intact across gc_move() (payload-only copy & clear)
     src = replace_once!(
       src,
+      "    /* Move the object */\n" \
+      "    memcpy((void *)dest, (void *)src, MIN(src_slot_size, slot_size));\n\n" \
+      "    if (src_slot_size != slot_size) {\n" \
+      "        rb_gc_obj_changed_slot_size(dest, slot_size - RVALUE_OVERHEAD);\n" \
+      "    }\n\n" \
+      "    if (RVALUE_OVERHEAD > 0) {\n" \
+      "        void *dest_overhead = (void *)(((uintptr_t)dest) + slot_size - RVALUE_OVERHEAD);\n" \
+      "        void *src_overhead = (void *)(((uintptr_t)src) + src_slot_size - RVALUE_OVERHEAD);\n\n" \
+      "        memcpy(dest_overhead, src_overhead, RVALUE_OVERHEAD);\n" \
+      "    }\n\n" \
       "    memset((void *)src, 0, src_slot_size);",
       <<~'C'.chomp
+            /* Move the object */
         #if defined(RUBY_FUZZ_SLAB_SAN) && !GC_DEBUG
+            slab_san_check_rvalue(src, "gc_move");
+            memcpy((void *)dest, (void *)src, MIN(src_slot_size, slot_size) - RVALUE_OVERHEAD);
+            if (src_slot_size != slot_size) {
+                rb_gc_obj_changed_slot_size(dest, slot_size - RVALUE_OVERHEAD);
+            }
+            slab_san_stamp_rvalue(dest);
             memset((void *)src, 0, src_slot_size - RVALUE_OVERHEAD);
             slab_san_stamp_rvalue(src);
         #else
+            memcpy((void *)dest, (void *)src, MIN(src_slot_size, slot_size));
+
+            if (src_slot_size != slot_size) {
+                rb_gc_obj_changed_slot_size(dest, slot_size - RVALUE_OVERHEAD);
+            }
+
+            if (RVALUE_OVERHEAD > 0) {
+                void *dest_overhead = (void *)(((uintptr_t)dest) + slot_size - RVALUE_OVERHEAD);
+                void *src_overhead = (void *)(((uintptr_t)src) + src_slot_size - RVALUE_OVERHEAD);
+
+                memcpy(dest_overhead, src_overhead, RVALUE_OVERHEAD);
+            }
+
             memset((void *)src, 0, src_slot_size);
         #endif
+      C
+    )
+
+    # 5c. Unpoison page body before releasing it back to page_pool/OS
+    src = replace_once!(
+      src,
+      "    heap_page_body_free(page->body, page->arena);\n    free(page);",
+      <<~'C'.chomp
+        #if defined(RUBY_FUZZ_SLAB_SAN) && !GC_DEBUG
+            asan_unpoison_memory_region(page->body, HEAP_PAGE_SIZE, false);
+        #endif
+            heap_page_body_free(page->body, page->arena);
+            free(page);
       C
     )
 
@@ -230,16 +281,21 @@ module PatchSlabSan
         static inline void
         xmalloc_san_stamp(struct malloc_obj_info *info, size_t total_size)
         {
+            asan_unpoison_memory_region(info, total_size, false);
             info->size = total_size;
             info->magic = XMALLOC_SAN_LIVE_MAGIC ^ (uintptr_t)(info + 1);
             size_t user_size = total_size - sizeof(struct malloc_obj_info) - XMALLOC_SAN_TAIL_RZ;
-            memset((uint8_t *)(info + 1) + user_size, XMALLOC_SAN_TAIL_BYTE, XMALLOC_SAN_TAIL_RZ);
+            uint8_t *tail = (uint8_t *)(info + 1) + user_size;
+            memset(tail, XMALLOC_SAN_TAIL_BYTE, XMALLOC_SAN_TAIL_RZ);
+            asan_poison_memory_region(info, sizeof(struct malloc_obj_info));
+            asan_poison_memory_region(tail, XMALLOC_SAN_TAIL_RZ);
         }
 
         static inline void
         xmalloc_san_check(const struct malloc_obj_info *info, const char *where)
         {
             const uint8_t *user_ptr = (const uint8_t *)(info + 1);
+            asan_unpoison_memory_region(info, sizeof(struct malloc_obj_info), false);
             uint64_t expect_live = XMALLOC_SAN_LIVE_MAGIC ^ (uintptr_t)user_ptr;
             uint64_t expect_freed = XMALLOC_SAN_FREED_MAGIC ^ (uintptr_t)user_ptr;
             if (RB_UNLIKELY(info->magic != expect_live)) {
@@ -254,6 +310,7 @@ module PatchSlabSan
             }
             size_t user_size = info->size - sizeof(struct malloc_obj_info) - XMALLOC_SAN_TAIL_RZ;
             const uint8_t *tail = user_ptr + user_size;
+            asan_unpoison_memory_region(tail, XMALLOC_SAN_TAIL_RZ, false);
             for (unsigned i = 0; i < XMALLOC_SAN_TAIL_RZ; i++) {
                 if (RB_UNLIKELY(tail[i] != XMALLOC_SAN_TAIL_BYTE)) {
                     rb_bug("[slab-san] xmalloc HEAP OOB WRITE detected (%s) on %p (user_size=%zu, bad tail byte +%u = 0x%02x)",

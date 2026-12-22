@@ -82,9 +82,9 @@ RubyFuzzer.campaign "cruby-exec" do
 
   # CRuby execution sinks:
   #   - fuzz.cruby.vmcheck: Interp+YJIT+ZJIT+UBSan+VM_CHECK_MODE=1+IJON (primary execution workers, no ASan overhead)
-  #   - fuzz.cruby.sand:    Interp+YJIT+ZJIT+ASan+UBSan+VM_CHECK_MODE=1 (AFL++ SAND-only sanitizer target)
+  #   - fuzz.cruby.sand:    Interp+YJIT+ZJIT+ASan+UBSan+VM_CHECK_MODE=1+RUBY_FUZZ_SLAB_SAN (AFL++ SAND sanitizer target with poisoned slab/xmalloc redzones)
   #   - fuzz.ijon.cruby.fast / fuzz.cruby.fast / fuzz.cruby.cmplog: unsanitized fast/Redqueen exploration
-  fuzzer "fuzz.cruby.sand",      shape: :cruby_exec, ruby: :cruby, prism: :prism_a, jit: "both", vm_check: true,  sanitizers: %i[asan ubsan], afl: :sand
+  fuzzer "fuzz.cruby.sand",      shape: :cruby_exec, ruby: :cruby, prism: :prism_a, jit: "both", vm_check: true,  sanitizers: %i[asan ubsan], afl: :sand, cflags: %w[-DRUBY_FUZZ_SLAB_SAN]
   fuzzer "fuzz.cruby.vmcheck",   shape: :cruby_exec, ruby: :cruby, prism: :prism_a, jit: "both", vm_check: true,  sanitizers: [:ubsan],       afl: :pcguard, ijon: true
   fuzzer "fuzz.cruby.slabsan",   shape: :cruby_exec, ruby: :cruby, prism: :prism_a, jit: "none", vm_check: true,  sanitizers: [:ubsan],       afl: :pcguard, cflags: %w[-DRUBY_FUZZ_SLAB_SAN]
   fuzzer "fuzz.ijon.cruby.fast", shape: :cruby_exec, ruby: :cruby, prism: :prism_a, jit: "none", vm_check: false, sanitizers: [],             afl: :pcguard, ijon: true
