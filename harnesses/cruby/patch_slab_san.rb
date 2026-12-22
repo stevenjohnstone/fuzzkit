@@ -10,6 +10,9 @@
 #   3. Strict RSTRING() / RARRAY() / RTYPEDDATA() macro type assertions in
 #      include/ruby/internal/core/{rstring,rarray,rtypeddata}.h (disable via
 #      -DSLAB_SAN_TYPE_CHECK=0 or #define SLAB_SAN_NO_TYPE_CHECK).
+#   4. RVALUE slot quarantine (per-page quarantine_bits bitmap + 0xDB body
+#      poisoning + write-after-free verification on next sweep & GC.verify;
+#      disable via -DSLAB_SAN_QUARANTINE=0).
 #
 # Zero ASan FakeStack, zero arm64 coroutine/Ractor stack conflicts, 100%
 # compatible with CRuby's conservative GC, compaction, YJIT, and ZJIT.
@@ -185,16 +188,197 @@ module PatchSlabSan
       C
     )
 
-    # 5. Verify RVALUE canary on every live object in verify_internal_consistency_i()
+    # 5. Verify RVALUE canary (and quarantined slot WAF poison) in verify_internal_consistency_i()
     src = replace_once!(
       src,
       "            if (gc_slot_live_object_p(objspace, obj)) {\n                /* count objects */",
       <<~'C'.chomp
+        #if defined(RUBY_FUZZ_SLAB_SAN) && !GC_DEBUG && SLAB_SAN_QUARANTINE
+                    if (MARKED_IN_BITMAP(GET_HEAP_PAGE(obj)->quarantine_bits, obj)) {
+                        slab_san_check_quarantined_slot(GET_HEAP_PAGE(obj), obj, stride, "verify_internal_consistency");
+                    }
+        #endif
                     if (gc_slot_live_object_p(objspace, obj)) {
         #if defined(RUBY_FUZZ_SLAB_SAN) && !GC_DEBUG
                         slab_san_check_rvalue(obj, "verify_internal_consistency");
         #endif
                         /* count objects */
+      C
+    )
+
+    # 5a. Add per-page quarantine_bits bitmap on struct heap_page
+    src = replace_once!(
+      src,
+      "    bits_t age_bits[HEAP_PAGE_BITMAP_LIMIT * RVALUE_AGE_BIT_COUNT];\n};",
+      <<~'C'.chomp
+            bits_t age_bits[HEAP_PAGE_BITMAP_LIMIT * RVALUE_AGE_BIT_COUNT];
+        #if defined(RUBY_FUZZ_SLAB_SAN) && !GC_DEBUG
+        # ifndef SLAB_SAN_QUARANTINE
+        #  define SLAB_SAN_QUARANTINE 1
+        # endif
+        # if SLAB_SAN_QUARANTINE
+            bits_t quarantine_bits[HEAP_PAGE_BITMAP_LIMIT];
+        # endif
+        #endif
+        };
+      C
+    )
+
+    # 5a2. Inject quarantine helpers before gc_sweep_plane()
+    src = replace_once!(
+      src,
+      "static inline void\ngc_sweep_plane(rb_objspace_t *objspace, rb_heap_t *heap, uintptr_t p, bits_t bitset, struct gc_sweep_context *ctx)",
+      <<~'C'.chomp
+        #if defined(RUBY_FUZZ_SLAB_SAN) && !GC_DEBUG && SLAB_SAN_QUARANTINE
+        # define SLAB_SAN_QUARANTINE_BYTE 0xDB
+
+        static inline void
+        slab_san_quarantine_slot(struct heap_page *page, VALUE obj, short slot_size)
+        {
+            RBASIC(obj)->flags = 0;
+            size_t body_len = (size_t)slot_size - RVALUE_OVERHEAD - sizeof(VALUE);
+            memset((uint8_t *)obj + sizeof(VALUE), SLAB_SAN_QUARANTINE_BYTE, body_len);
+            MARK_IN_BITMAP(page->quarantine_bits, obj);
+            page->heap->total_freed_objects++;
+            rb_asan_poison_object(obj);
+        }
+
+        static inline void
+        slab_san_check_quarantined_slot(struct heap_page *page, VALUE obj, size_t slot_size, const char *where)
+        {
+            (void)page;
+            if (RB_UNLIKELY(RBASIC(obj)->flags != 0)) {
+                rb_bug("[slab-san] RVALUE WRITE-AFTER-FREE detected (%s) on %p (corrupted flags=0x%"PRIxVALUE")",
+                       where, (void *)obj, RBASIC(obj)->flags);
+            }
+            const uint8_t *body = (const uint8_t *)obj + sizeof(VALUE);
+            size_t body_len = slot_size - RVALUE_OVERHEAD - sizeof(VALUE);
+            for (size_t i = 0; i < body_len; i++) {
+                if (RB_UNLIKELY(body[i] != SLAB_SAN_QUARANTINE_BYTE)) {
+                    rb_bug("[slab-san] RVALUE WRITE-AFTER-FREE detected (%s) on %p (bad byte +%zu = 0x%02x, expected 0x%02x)",
+                           where, (void *)obj, sizeof(VALUE) + i, (unsigned)body[i], (unsigned)SLAB_SAN_QUARANTINE_BYTE);
+                }
+            }
+            slab_san_check_rvalue(obj, where);
+        }
+
+        static inline void
+        slab_san_release_quarantined_slot(struct heap_page *page, VALUE obj, short slot_size)
+        {
+            slab_san_check_quarantined_slot(page, obj, (size_t)slot_size, "quarantine_release");
+            CLEAR_IN_BITMAP(page->quarantine_bits, obj);
+            size_t body_len = (size_t)slot_size - RVALUE_OVERHEAD - sizeof(VALUE);
+            memset((uint8_t *)obj + sizeof(VALUE), 0, body_len);
+        }
+        #endif
+
+        static inline void
+        gc_sweep_plane(rb_objspace_t *objspace, rb_heap_t *heap, uintptr_t p, bits_t bitset, struct gc_sweep_context *ctx)
+      C
+    )
+
+    # 5a3. Release quarantined slots on next sweep & quarantine newly freed slots in gc_sweep_plane()
+    src = replace_once!(
+      src,
+      "            switch (BUILTIN_TYPE(vp)) {\n              case T_MOVED:",
+      <<~'C'.chomp
+        #if defined(RUBY_FUZZ_SLAB_SAN) && !GC_DEBUG && SLAB_SAN_QUARANTINE
+                    if (MARKED_IN_BITMAP(sweep_page->quarantine_bits, vp)) {
+                        slab_san_release_quarantined_slot(sweep_page, vp, slot_size);
+                        empty_slots++;
+                        gc_sweep_register_free_slot(&regions, p, slot_size);
+                        goto slab_san_next_slot;
+                    }
+        #endif
+                    switch (BUILTIN_TYPE(vp)) {
+                      case T_MOVED:
+      C
+    )
+
+    src = replace_once!(
+      src,
+      "                if (!rb_gc_obj_needs_cleanup_p(vp)) {\n" \
+      "                    (void)VALGRIND_MAKE_MEM_UNDEFINED((void*)p, slot_size);\n" \
+      "                    RBASIC(vp)->flags = 0;\n" \
+      "                    gc_sweep_register_free_slot(&regions, p, slot_size);\n" \
+      "                    gc_report(3, objspace, \"page_sweep: %s (fast path) is freed\\n\", rb_obj_info(vp));\n" \
+      "                    freed_slots++;\n" \
+      "                }",
+      <<~'C'.chomp
+                        if (!rb_gc_obj_needs_cleanup_p(vp)) {
+                            (void)VALGRIND_MAKE_MEM_UNDEFINED((void*)p, slot_size);
+        #if defined(RUBY_FUZZ_SLAB_SAN) && !GC_DEBUG && SLAB_SAN_QUARANTINE
+                            slab_san_quarantine_slot(sweep_page, vp, slot_size);
+                            gc_report(3, objspace, "page_sweep: %s (fast path) is quarantined\n", rb_obj_info(vp));
+        #else
+                            RBASIC(vp)->flags = 0;
+                            gc_sweep_register_free_slot(&regions, p, slot_size);
+                            gc_report(3, objspace, "page_sweep: %s (fast path) is freed\n", rb_obj_info(vp));
+                            freed_slots++;
+        #endif
+                        }
+      C
+    )
+
+    src = replace_once!(
+      src,
+      "                        if (gc_defer_thread_unsafe_free(objspace, vp,\n" \
+      "                                                        &ctx->trigger_thread_unsafe_sweep_postponed_job)) {\n" \
+      "                            (void)VALGRIND_MAKE_MEM_UNDEFINED((void*)p, slot_size);\n" \
+      "                            RBASIC(vp)->flags = 0;\n" \
+      "                            gc_sweep_register_free_slot(&regions, p, slot_size);\n" \
+      "                            freed_slots++;\n" \
+      "                        }",
+      <<~'C'.chomp
+                                if (gc_defer_thread_unsafe_free(objspace, vp,
+                                                                &ctx->trigger_thread_unsafe_sweep_postponed_job)) {
+                                    (void)VALGRIND_MAKE_MEM_UNDEFINED((void*)p, slot_size);
+        #if defined(RUBY_FUZZ_SLAB_SAN) && !GC_DEBUG && SLAB_SAN_QUARANTINE
+                                    slab_san_quarantine_slot(sweep_page, vp, slot_size);
+        #else
+                                    RBASIC(vp)->flags = 0;
+                                    gc_sweep_register_free_slot(&regions, p, slot_size);
+                                    freed_slots++;
+        #endif
+                                }
+      C
+    )
+
+    src = replace_once!(
+      src,
+      "                    if (gc_obj_free(objspace, vp)) {\n" \
+      "                        (void)VALGRIND_MAKE_MEM_UNDEFINED((void*)p, slot_size);\n" \
+      "                        RBASIC(vp)->flags = 0;\n" \
+      "                        gc_sweep_register_free_slot(&regions, p, slot_size);\n" \
+      "                        gc_report(3, objspace, \"page_sweep: %s is freed\\n\", rb_obj_info(vp));\n" \
+      "                        freed_slots++;\n" \
+      "                    }",
+      <<~'C'.chomp
+                            if (gc_obj_free(objspace, vp)) {
+                                (void)VALGRIND_MAKE_MEM_UNDEFINED((void*)p, slot_size);
+        #if defined(RUBY_FUZZ_SLAB_SAN) && !GC_DEBUG && SLAB_SAN_QUARANTINE
+                                slab_san_quarantine_slot(sweep_page, vp, slot_size);
+                                gc_report(3, objspace, "page_sweep: %s is quarantined\n", rb_obj_info(vp));
+        #else
+                                RBASIC(vp)->flags = 0;
+                                gc_sweep_register_free_slot(&regions, p, slot_size);
+                                gc_report(3, objspace, "page_sweep: %s is freed\n", rb_obj_info(vp));
+                                freed_slots++;
+        #endif
+                            }
+      C
+    )
+
+    src = replace_once!(
+      src,
+      "        }\n#if GC_SWEEP_DOWNWARDS\n        p -= slot_size;",
+      <<~'C'.chomp
+                }
+        #if defined(RUBY_FUZZ_SLAB_SAN) && !GC_DEBUG && SLAB_SAN_QUARANTINE
+        slab_san_next_slot:;
+        #endif
+        #if GC_SWEEP_DOWNWARDS
+                p -= slot_size;
       C
     )
 

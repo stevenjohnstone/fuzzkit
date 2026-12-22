@@ -113,6 +113,51 @@ class PatchSlabSanTest < Minitest::Test
       #  define RVALUE_OVERHEAD 0
       # endif
       #endif
+      struct heap_page {
+          bits_t age_bits[HEAP_PAGE_BITMAP_LIMIT * RVALUE_AGE_BIT_COUNT];
+      };
+      static inline void
+      gc_sweep_plane(rb_objspace_t *objspace, rb_heap_t *heap, uintptr_t p, bits_t bitset, struct gc_sweep_context *ctx)
+      {
+          do {
+              if (bitset & 1) {
+                  switch (BUILTIN_TYPE(vp)) {
+                    case T_MOVED:
+                      break;
+                    default:
+                      if (!rb_gc_obj_needs_cleanup_p(vp)) {
+                          (void)VALGRIND_MAKE_MEM_UNDEFINED((void*)p, slot_size);
+                          RBASIC(vp)->flags = 0;
+                          gc_sweep_register_free_slot(&regions, p, slot_size);
+                          gc_report(3, objspace, "page_sweep: %s (fast path) is freed\n", rb_obj_info(vp));
+                          freed_slots++;
+                      }
+                      else {
+                          if (RB_UNLIKELY(ctx->defer_thread_unsafe_local_sweep)) {
+                              if (gc_defer_thread_unsafe_free(objspace, vp,
+                                                              &ctx->trigger_thread_unsafe_sweep_postponed_job)) {
+                                  (void)VALGRIND_MAKE_MEM_UNDEFINED((void*)p, slot_size);
+                                  RBASIC(vp)->flags = 0;
+                                  gc_sweep_register_free_slot(&regions, p, slot_size);
+                                  freed_slots++;
+                              }
+                          }
+                          if (gc_obj_free(objspace, vp)) {
+                              (void)VALGRIND_MAKE_MEM_UNDEFINED((void*)p, slot_size);
+                              RBASIC(vp)->flags = 0;
+                              gc_sweep_register_free_slot(&regions, p, slot_size);
+                              gc_report(3, objspace, "page_sweep: %s is freed\n", rb_obj_info(vp));
+                              freed_slots++;
+                          }
+                      }
+                      break;
+                  }
+              }
+      #if GC_SWEEP_DOWNWARDS
+              p -= slot_size;
+      #endif
+          } while (bitset);
+      }
       void heap_add_page(void) {
           page->flags.body_zeroed = FALSE;
 
@@ -260,6 +305,10 @@ class PatchSlabSanTest < Minitest::Test
       assert_includes c_src, "asan_poison_memory_region(tail, XMALLOC_SAN_TAIL_RZ)"
       assert_includes c_src, "asan_unpoison_memory_region(page->body, HEAP_PAGE_SIZE, false)"
       assert_includes c_src, "memcpy((void *)dest, (void *)src, MIN(src_slot_size, slot_size) - RVALUE_OVERHEAD);"
+      assert_includes c_src, "bits_t quarantine_bits[HEAP_PAGE_BITMAP_LIMIT];"
+      assert_includes c_src, "slab_san_quarantine_slot(sweep_page, vp, slot_size);"
+      assert_includes c_src, "slab_san_release_quarantined_slot(sweep_page, vp, slot_size);"
+      assert_includes c_src, "slab_san_check_quarantined_slot(GET_HEAP_PAGE(obj), obj, stride, \"verify_internal_consistency\");"
 
       rstring_h = File.read(File.join(dir, "include", "ruby", "internal", "core", "rstring.h"))
       assert_includes rstring_h, "rbimpl_slab_san_rstring("

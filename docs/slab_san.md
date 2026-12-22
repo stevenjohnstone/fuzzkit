@@ -114,23 +114,29 @@ Key implementation details:
 
 ---
 
-## Planned Checks (Roadmap — Issue #5)
+### 4. `RVALUE` Slot Quarantine (`gc/default/default.c`)
 
-### 4. `RVALUE` Slot Quarantine *(planned)*
-
-Instead of returning swept slots directly to `free_region` on the same GC cycle, add a per-page `quarantine_bits` bitmap on `struct heap_page` (alongside existing `mark_bits` / `pinned_bits`):
+Instead of returning swept slots directly to `free_region` on the same GC cycle, `RUBY_FUZZ_SLAB_SAN` adds a per-page `quarantine_bits[HEAP_PAGE_BITMAP_LIMIT]` bitmap to `struct heap_page` (alongside `mark_bits` / `pinned_bits`):
 
 ```text
-gc_sweep_page():
-  dead slot --> flags = T_NONE (0), body poisoned with 0xDB, set quarantine_bits[slot]
+gc_sweep_plane() (cycle N):
+  dead slot --> flags = T_NONE (0), body [8..slot_size-16) poisoned with 0xDB,
+                set quarantine_bits[slot], rb_asan_poison_object(slot)
                 (NOT added to free_region yet -> no immediate reuse, no free_region clobber)
 
-Next sweep (or after K cycles, bounded per objspace):
-  quarantined slot --> verify all 0xDB payload bytes intact (catches WRITE-after-free!)
-                   --> clear quarantine_bits[slot], register in free_region
+verify_internal_consistency_i() / gc_sweep_plane() (cycle N+1):
+  quarantined slot --> verify flags == 0 and all 0xDB payload bytes + trailing canary intact
+                       (catches WRITE-after-free!)
+                   --> clear quarantine_bits[slot], zero body, register in free_region
 ```
 
-Combined with Check #3, any stale `VALUE` dereferenced during quarantine either faults on `0xDBDBDBDBDBDBDBDB` or trips `[slab-san]` on `builtin_type=0` (`T_NONE`).
+Combined with Check #3 and ASan poisoning:
+- **Use-after-free reads**: immediately fault on `0xDBDBDBDBDBDBDBDB` pointers, trip `[slab-san]` on `builtin_type=0` (`T_NONE`), or fire `AddressSanitizer: use-after-poison` under `fuzz.cruby.sand`.
+- **Write-after-free**: immediately aborts with `[slab-san] RVALUE WRITE-AFTER-FREE detected` on `verify_internal_consistency` or on the next sweep's `quarantine_release`.
+
+---
+
+## Planned Checks (Roadmap — Issue #5)
 
 ### 5. Ractor Ownership Checks *(planned)*
 
@@ -158,6 +164,7 @@ make -j btest BTEST_OPTS="-j8"
 | :--- | :--- | :--- |
 | `-DRUBY_FUZZ_SLAB_SAN` | — | Enables all implemented slab-san checks. |
 | `-DSLAB_SAN_TYPE_CHECK=0` | `1` | Disables `RSTRING`/`RARRAY`/`RTYPEDDATA` macro assertions while keeping VWA + `xmalloc` canaries. |
+| `-DSLAB_SAN_QUARANTINE=0` | `1` | Disables 1-cycle `RVALUE` slot quarantine while keeping redzones and type assertions. |
 | `#define SLAB_SAN_NO_TYPE_CHECK` | unset | Per-translation-unit opt-out for internal files that intentionally cast raw slots. |
 
 ### Tests
@@ -175,7 +182,7 @@ Because `[slab-san]` catches memory errors before they corrupt unrelated state, 
 | **Macro type assertion** (`RSTRING` / `RARRAY` / `RTYPEDDATA`) | 1. **Swap to a special constant**: If the input passed a heap object (e.g. `[]` → `RSTRING`, which silently reads `RArray` fields as `RString`), replace the bad value with a `Fixnum` (e.g. `2451545`), `nil`, `true`, or `:sym`. Dereferencing the tagged immediate turns silent type confusion into a deterministic release `SIGSEGV`.<br>2. **Try `CPPFLAGS="-DRUBY_DEBUG=1"`**: Upstream already enables `RBIMPL_ASSERT_TYPE` (`RARRAY`) and `RBIMPL_TYPEDDATA_PRECONDITION` (`RTYPEDDATA`) under `RUBY_DEBUG`. |
 | **`xmalloc` OOB / double-free / UAF** | Build upstream with `-fsanitize=address` and run with `ASAN_OPTIONS=detect_leaks=0:detect_stack_use_after_return=0` (disabling FakeStack avoids conservative-GC false positives). Because `ruby_xmalloc` delegates to `malloc`/`free`, ASan reproduces exact 1-byte OOBs, double-frees, and UAFs directly. |
 | **VWA intra-slab `RVALUE` OOB** | ASan is blind to intra-slab writes, so spray neighboring objects in the **same VWA size pool** around the triggering object (e.g. `1000.times { ... }`), then run `GC.start` / `GC.verify_internal_consistency` or inspect the neighbors. Overwriting the adjacent slot's `RBasic::flags`/`klass` turns the overflow into a deterministic `SIGSEGV` or `[BUG]` on stock Ruby. |
-| **`RVALUE` quarantine (UAF)** *(planned)* | Insert `GC.start` (or `GC.compact` / `GC.stress = true`) plus same-pool allocation churn (`1000.times { "A" * 40 }`) between the free and the stale use so the freed slot is overwritten with a different type or payload before dereference. |
+| **`RVALUE` quarantine (UAF / WAF)** | Insert `GC.start` (or `GC.compact` / `GC.stress = true`) plus same-pool allocation churn (`1000.times { "A" * 40 }`) between the free and the stale use so the freed slot is overwritten with a different type or payload before dereference. |
 | **Ractor ownership** *(planned)* | Build upstream with `-DVM_CHECK_MODE=1` (or `-DRUBY_DEBUG=1`) and run concurrent mutation + `GC.start` from both Ractors in a loop to turn the cross-Ractor leak into a deterministic `SIGSEGV` or `VM_ASSERT`. |
 
 In all cases, the `[slab-san]` diagnostic provides the exact `file:line`, `builtin_type`/`flags`, or `user_size` and corrupted byte offset to include alongside the upstream reproducer.
