@@ -144,6 +144,8 @@ RubyFuzzer.campaign "cruby-exec" do
     # ZJIT + UBSan + VM_CHECK_MODE=1 + IJON workers (ASan via SAND on zjit-1)
     { id: "zjit-1",   fuzzer: "fuzz.cruby.vmcheck", mutator: "libprismmutator.so", aux: "fuzz.cruby.sand", no_trim: true,  schedule: "explore", afl_flags: [], env: { FUZZ_CRUBY_ENGINE: "zjit", AFL_SAN_ABSTRACTION: "coverage_increase", PRISM_MUTATOR_BANDIT: "exp3", PRISM_MUTATOR_BANDIT_STATS: "tmp/fuzz-cruby/logs/bandit-zjit-1.csv" }, color: "#a855f7" },
     { id: "zjit-2",   fuzzer: "fuzz.cruby.vmcheck", mutator: "libprismmutator.so", no_trim: true,  schedule: "fast",    afl_flags: [],       env: { FUZZ_CRUBY_ENGINE: "zjit", PRISM_MUTATOR_PROFILE: "torture" }, color: "#e879f9" },
+    # Fork-snapshot differential JIT oracle (interp vs ZJIT/YJIT observational equivalence)
+    { id: "jit-diff", fuzzer: "fuzz.cruby.vmcheck", mutator: "libprismmutator.so", no_trim: true,  schedule: "explore", afl_flags: [],       env: { FUZZ_CRUBY_ENGINE: "interp", FUZZ_CRUBY_JIT_DIFF: non_empty_env.call("FUZZ_CRUBY_JIT_DIFF") || "zjit", FUZZ_CRUBY_TIMEOUT_MS: "500" }, color: "#f59e0b" },
     # GC compaction & internal consistency verification worker (VM_CHECK_MODE=1 + UBSan + VWA Slab/xmalloc Sanitizer)
     { id: "gc",       fuzzer: "fuzz.cruby.slabsan", mutator: "libprismmutator.so", no_trim: true,  schedule: "explore", afl_flags: [],       env: { FUZZ_CRUBY_ENGINE: "interp", FUZZ_CRUBY_GC_VERIFY: "2", PRISM_MUTATOR_PROFILE: "torture" }, color: "#f97316" },
     # Dedicated Ractor worker (VM_CHECK_MODE=1 + UBSan + VWA Slab/xmalloc Sanitizer — arm64-safe replacement for ASan!)

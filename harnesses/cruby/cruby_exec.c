@@ -8,6 +8,7 @@
  *
  * Environment variables:
  *   FUZZ_CRUBY_ENGINE=interp|yjit|zjit   Engine mode (default: interp)
+ *   FUZZ_CRUBY_JIT_DIFF=yjit|zjit        Fork-snapshot differential oracle (interp vs YJIT/ZJIT)
  *   FUZZ_CRUBY_MAX_OPS=<N>               Call/back-edge budget (default: 5000)
  *   FUZZ_CRUBY_TIMEOUT_MS=<N>            ITIMER_VIRTUAL budget in ms (default: 200)
  *   FUZZ_CRUBY_GC_VERIFY=1|2             1: GC.auto_compact + compact + verify_internal_consistency; 2: + verify_compaction_references
@@ -55,6 +56,8 @@ extern void rb_fuzz_set_box_budget(long limit);
 extern void rb_fuzz_set_thread_budget(long limit);
 extern void rb_fuzz_set_fiber_budget(long limit);
 extern void rb_thread_atfork(void);
+extern volatile sig_atomic_t rb_fuzz_budget_hit;
+extern volatile sig_atomic_t rb_fuzz_budget_trips;
 #else
 static void rb_fuzz_set_op_budget(int64_t ops) { (void)ops; }
 static void rb_fuzz_trip_budget(void) {}
@@ -62,6 +65,8 @@ static void rb_fuzz_set_ractor_budget(long limit) { (void)limit; }
 static void rb_fuzz_set_box_budget(long limit) { (void)limit; }
 static void rb_fuzz_set_thread_budget(long limit) { (void)limit; }
 static void rb_fuzz_set_fiber_budget(long limit) { (void)limit; }
+static volatile sig_atomic_t rb_fuzz_budget_hit = 0;
+static volatile sig_atomic_t rb_fuzz_budget_trips = 0;
 #endif
 
 #ifdef FUZZ_COVERAGE
@@ -579,6 +584,188 @@ redirect_stdio_devnull(void)
   if (dn > STDERR_FILENO) close(dn);
 }
 
+static VALUE g_jit_diff_mod = Qnil;
+static ID g_jit_diff_run_id = 0;
+
+static int
+cruby_ident_char(unsigned char c)
+{
+  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+         (c >= '0' && c <= '9') || c == '_';
+}
+
+/* Fast source-level pre-filter for FUZZ_CRUBY_JIT_DIFF: skip inputs containing
+ * NUL bytes or known nondeterministic / introspection / threading APIs. */
+static int
+cruby_jit_diff_source_noisy(const char *code, size_t len)
+{
+  static const char *const noisy_words[] = {
+    "Time", "Process", "GC", "ObjectSpace", "YJIT", "ZJIT",
+    "Thread", "Ractor", "Fiber", "Random", "SecureRandom",
+    "srand", "rand", "object_id", "__id__", "fork", "spawn",
+    "system", "exec", "sleep", "IO", "File", "Dir", "Socket",
+    "STDIN", "STDOUT", "STDERR", "ENV", "caller", "backtrace",
+    "TracePoint", "Signal", "at_exit", "exit", "abort", "Binding",
+    "PID", "PROCESS_ID",
+    NULL
+  };
+  if (len == 0 || memchr(code, '\0', len) != NULL) return 1;
+  /* Skip $$ (current process PID, which differs across forked children). */
+  for (size_t pos = 0; pos + 1 < len; pos++) {
+    if (code[pos] == '$' && code[pos + 1] == '$') return 1;
+  }
+  for (size_t i = 0; noisy_words[i] != NULL; i++) {
+    const char *w = noisy_words[i];
+    size_t wlen = strlen(w);
+    if (wlen > len) continue;
+    for (size_t pos = 0; pos + wlen <= len; pos++) {
+      if (memcmp(code + pos, w, wlen) == 0) {
+        int left_ok = (pos == 0) || !cruby_ident_char((unsigned char)code[pos - 1]);
+        int right_ok = (pos + wlen == len) || !cruby_ident_char((unsigned char)code[pos + wlen]);
+        if (left_ok && right_ok) return 1;
+      }
+    }
+  }
+  return 0;
+}
+
+struct jit_diff_call_ctx {
+  const char *code;
+  size_t code_len;
+  int jit_mode; /* 0 = interp, 1 = yjit, 2 = zjit */
+};
+
+static VALUE
+jit_diff_call_body(VALUE arg)
+{
+  struct jit_diff_call_ctx *c = (struct jit_diff_call_ctx *)arg;
+  VALUE code_str = rb_utf8_str_new(c->code, (long)c->code_len);
+  VALUE mode_sym = Qnil;
+  if (c->jit_mode == 1) mode_sym = ID2SYM(rb_intern("yjit"));
+  else if (c->jit_mode == 2) mode_sym = ID2SYM(rb_intern("zjit"));
+  return rb_funcall(g_jit_diff_mod, g_jit_diff_run_id, 2, code_str, mode_sym);
+}
+
+/* Fork a clean child from the pre-eval COW snapshot, optionally enable YJIT/ZJIT,
+ * evaluate `code`, and return the canonical summary via pipe.
+ * Returns: 0 = got summary in out_buf, 1 = skip (timeout/budget/syntax/threaded/nomem),
+ *         -1 = child crashed with fatal signal (out_sig set). */
+static int
+run_jit_diff_child(const char *code, size_t code_len, int jit_mode,
+                   long max_ops, long timeout_ms, long max_nofile, int no_seccomp,
+                   char *out_buf, size_t out_cap, int *out_sig)
+{
+  int pfd[2];
+  if (pipe(pfd) != 0) return 1;
+  pid_t cpid = fork();
+  if (cpid < 0) {
+    close(pfd[0]);
+    close(pfd[1]);
+    return 1;
+  }
+  if (cpid == 0) {
+    close(pfd[0]);
+#ifdef RUBY_FUZZ_OP_BUDGET
+    rb_thread_atfork();
+#endif
+    redirect_stdio_devnull();
+#ifndef FUZZ_HAS_ASAN
+    long max_mb = env_long("FUZZ_CRUBY_MAX_ALLOC_MB", 512);
+    if (max_mb > 0) {
+      struct rlimit rl;
+      rl.rlim_cur = (rlim_t)max_mb * 1024u * 1024u;
+      rl.rlim_max = rl.rlim_cur;
+      (void)setrlimit(RLIMIT_AS, &rl);
+    }
+#endif
+    if (max_nofile > 0) {
+      struct rlimit rl_nofile;
+      rl_nofile.rlim_cur = (rlim_t)max_nofile;
+      rl_nofile.rlim_max = rl_nofile.rlim_cur;
+      (void)setrlimit(RLIMIT_NOFILE, &rl_nofile);
+    }
+    if (!no_seccomp) {
+      if (cruby_fuzz_install_seccomp() != 0) _exit(2);
+    } else {
+      (void)chdir("/tmp");
+    }
+    if (max_ops > 0) {
+      rb_fuzz_set_op_budget((int64_t)max_ops);
+    }
+    if (timeout_ms > 0) {
+      struct itimerval it;
+      memset(&it, 0, sizeof(it));
+      it.it_value.tv_sec = timeout_ms / 1000;
+      it.it_value.tv_usec = (timeout_ms % 1000) * 1000;
+      it.it_interval.tv_usec = 10000;
+      (void)setitimer(ITIMER_VIRTUAL, &it, NULL);
+      struct itimerval wall_it;
+      memset(&wall_it, 0, sizeof(wall_it));
+      long wms = timeout_ms + 250;
+      wall_it.it_value.tv_sec = wms / 1000;
+      wall_it.it_value.tv_usec = (wms % 1000) * 1000;
+      (void)setitimer(ITIMER_REAL, &wall_it, NULL);
+    }
+
+    struct jit_diff_call_ctx ctx = { code, code_len, jit_mode };
+    int state = 0;
+    VALUE res = rb_protect(jit_diff_call_body, (VALUE)&ctx, &state);
+    int budget_hit = (rb_fuzz_budget_hit != 0 || rb_fuzz_budget_trips > 0);
+    rb_fuzz_set_op_budget(0);
+
+    const char *msg = "SKIP";
+    size_t mlen = 4;
+    if (budget_hit) {
+      msg = "BUDGET";
+      mlen = 6;
+    } else if (state != 0) {
+      VALUE err = rb_errinfo();
+      if (!NIL_P(err) && rb_obj_is_kind_of(err, rb_eNoMemError)) {
+        msg = "NOMEM";
+        mlen = 5;
+      } else {
+        msg = "SKIP";
+        mlen = 4;
+      }
+    } else if (RB_TYPE_P(res, T_STRING)) {
+      msg = RSTRING_PTR(res);
+      mlen = (size_t)RSTRING_LEN(res);
+      if (mlen > 500) mlen = 500;
+    }
+    (void)!write(pfd[1], msg, mlen);
+    close(pfd[1]);
+    _exit(0);
+  }
+
+  close(pfd[1]);
+  size_t total = 0;
+  while (total + 1 < out_cap) {
+    ssize_t n = read(pfd[0], out_buf + total, out_cap - 1 - total);
+    if (n <= 0) break;
+    total += (size_t)n;
+  }
+  out_buf[total] = '\0';
+  close(pfd[0]);
+
+  int wst = 0;
+  (void)waitpid(cpid, &wst, 0);
+  if (WIFSIGNALED(wst)) {
+    int sig = WTERMSIG(wst);
+    if (sig == SIGALRM || sig == SIGVTALRM || sig == SIGKILL) return 1;
+    if (out_sig) *out_sig = sig;
+    return -1;
+  }
+  if (total == 0 ||
+      strcmp(out_buf, "SYNTAX") == 0 ||
+      strcmp(out_buf, "BUDGET") == 0 ||
+      strcmp(out_buf, "THREADED") == 0 ||
+      strcmp(out_buf, "NOMEM") == 0 ||
+      strcmp(out_buf, "SKIP") == 0) {
+    return 1;
+  }
+  return 0;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -596,6 +783,10 @@ main(int argc, char **argv)
 
   const char *engine = getenv("FUZZ_CRUBY_ENGINE");
   if (!engine || !*engine) engine = "interp";
+  const char *jit_diff = getenv("FUZZ_CRUBY_JIT_DIFF");
+  int jit_diff_mode = 0;
+  if (jit_diff && strcmp(jit_diff, "yjit") == 0) jit_diff_mode = 1;
+  else if (jit_diff && strcmp(jit_diff, "zjit") == 0) jit_diff_mode = 2;
   long max_ops = env_long("FUZZ_CRUBY_MAX_OPS", 5000);
   long timeout_ms = env_long("FUZZ_CRUBY_TIMEOUT_MS", 200);
   long gc_verify = env_long("FUZZ_CRUBY_GC_VERIFY", 0);
@@ -651,7 +842,15 @@ main(int argc, char **argv)
   if (!verbose) {
     ruby_argv[ruby_argc++] = (char *)"-W0";
   }
-  if (strcmp(engine, "yjit") == 0) {
+  if (jit_diff_mode == 1) {
+    ruby_argv[ruby_argc++] = (char *)"--yjit-disable";
+    ruby_argv[ruby_argc++] = (char *)"--yjit-call-threshold=1";
+    ruby_argv[ruby_argc++] = (char *)"--yjit-verify-ctx";
+  } else if (jit_diff_mode == 2) {
+    ruby_argv[ruby_argc++] = (char *)"--zjit-disable";
+    ruby_argv[ruby_argc++] = (char *)"--zjit-call-threshold=2";
+    ruby_argv[ruby_argc++] = (char *)"--zjit-num-profiles=1";
+  } else if (strcmp(engine, "yjit") == 0) {
     ruby_argv[ruby_argc++] = (char *)"--yjit";
     ruby_argv[ruby_argc++] = (char *)"--yjit-call-threshold=1";
     ruby_argv[ruby_argc++] = (char *)"--yjit-verify-ctx";
@@ -688,7 +887,15 @@ main(int argc, char **argv)
   rb_gc_register_mark_object(g_vm_stat_m);
   g_gc_stat_m = rb_funcall(g_gc_mod, rb_intern("method"), 1, ID2SYM(rb_intern("stat")));
   rb_gc_register_mark_object(g_gc_stat_m);
-  if (strcmp(engine, "yjit") == 0) {
+  if (jit_diff_mode == 1) {
+    ruby_argv[ruby_argc++] = (char *)"--yjit-disable";
+    ruby_argv[ruby_argc++] = (char *)"--yjit-call-threshold=1";
+    ruby_argv[ruby_argc++] = (char *)"--yjit-verify-ctx";
+  } else if (jit_diff_mode == 2) {
+    ruby_argv[ruby_argc++] = (char *)"--zjit-disable";
+    ruby_argv[ruby_argc++] = (char *)"--zjit-call-threshold=2";
+    ruby_argv[ruby_argc++] = (char *)"--zjit-num-profiles=1";
+  } else if (strcmp(engine, "yjit") == 0) {
     VALUE yjit_mod = rb_const_get(rubyvm_mod, rb_intern("YJIT"));
     g_jit_stats_m = rb_funcall(yjit_mod, rb_intern("method"), 1, ID2SYM(rb_intern("runtime_stats")));
     rb_gc_register_mark_object(g_jit_stats_m);
@@ -816,6 +1023,80 @@ main(int argc, char **argv)
     }
   }
   /* Stabilize pre-fork heap state so forked children start from a consistent GC baseline. */
+  if (jit_diff_mode != 0) {
+    int jd_state = 0;
+    rb_eval_string_protect(
+        "module FuzzJitDiff\n"
+        "  ADDR_RE = /0x[0-9a-fA-F]{6,16}/\n"
+        "  class Out\n"
+        "    attr_reader :s\n"
+        "    def initialize; @s = +''.b; end\n"
+        "    def write(x); str = x.to_s.b; @s << str if @s.bytesize < 4096; str.bytesize; end\n"
+        "    def puts(*a); a.empty? ? write(\"\\n\") : a.each { |x| write(x); write(\"\\n\") }; nil; end\n"
+        "    def print(*a); a.each { |x| write(x) }; nil; end\n"
+        "    def flush; self; end\n"
+        "    def sync=(_); end\n"
+        "    def sync; true; end\n"
+        "    def isatty; false; end\n"
+        "    def tty?; false; end\n"
+        "  end\n"
+        "  def self.canon(val, depth = 0)\n"
+        "    return '<d>' if depth > 3\n"
+        "    case val\n"
+        "    when NilClass, TrueClass, FalseClass, Integer, Symbol\n"
+        "      \"#{val.class}:#{val.inspect}\"\n"
+        "    when Float\n"
+        "      val.nan? ? 'Float:NaN' : \"Float:#{val.inspect}\"\n"
+        "    when String\n"
+        "      s = val.b.gsub(ADDR_RE, '0xA')\n"
+        "      \"Str(#{val.encoding.name},#{s.bytesize}):#{s.byteslice(0, 48).inspect}\"\n"
+        "    when Array\n"
+        "      \"Ary(#{val.size})[#{val.first(8).map { |x| canon(x, depth + 1) }.join(',')}]\"\n"
+        "    when Hash\n"
+        "      \"Hsh(#{val.size}){#{val.first(8).map { |k, v| \"#{canon(k, depth + 1)}=>#{canon(v, depth + 1)}\" }.join(',')}}\"\n"
+        "    else\n"
+        "      s = (val.inspect.b rescue val.class.name.to_s.b).gsub(ADDR_RE, '0xA')\n"
+        "      \"#{val.class}:#{s.byteslice(0, 48).inspect}\"\n"
+        "    end\n"
+        "  rescue Exception => e\n"
+        "    \"CERR:#{e.class}\"\n"
+        "  end\n"
+        "  def self.run(code, jit_sym)\n"
+        "    return 'SYNTAX' unless code.valid_encoding?\n"
+        "    out = Out.new\n"
+        "    $stdout = out\n"
+        "    $stderr = Out.new\n"
+        "    RubyVM::YJIT.enable if jit_sym == :yjit\n"
+        "    RubyVM::ZJIT.enable if jit_sym == :zjit\n"
+        "    res = begin\n"
+        "      fn = Object.new\n"
+        "      fn.instance_eval(\"def __fuzz_run\\n#{code}\\nend\", 'fuzz.rb', 1)\n"
+        "      r1 = fn.__fuzz_run\n"
+        "      r2 = fn.__fuzz_run\n"
+        "      \"OK|#{canon(r1)}|#{canon(r2)}\"\n"
+        "    rescue SyntaxError\n"
+        "      return 'SYNTAX'\n"
+        "    rescue Interrupt\n"
+        "      return 'BUDGET'\n"
+        "    rescue NoMemoryError\n"
+        "      return 'NOMEM'\n"
+        "    rescue Exception => e\n"
+        "      \"EXC|#{e.class}\"\n"
+        "    end\n"
+        "    return 'THREADED' if Thread.list.size > 1\n"
+        "    so = out.s.gsub(ADDR_RE, '0xA')\n"
+        "    \"#{res}|OUT(#{so.bytesize}):#{so.byteslice(0, 48).inspect}\"\n"
+        "  end\n"
+        "end\n",
+        &jd_state);
+    if (jd_state == 0) {
+      g_jit_diff_mod = rb_const_get(rb_cObject, rb_intern("FuzzJitDiff"));
+      g_jit_diff_run_id = rb_intern("run");
+    } else {
+      fprintf(stderr, "cruby_exec: failed to initialize FuzzJitDiff (state=%d)\n", jd_state);
+      return 1;
+    }
+  }
   rb_gc_start();
 #ifdef PRISM_FUZZ_IJON
   /* Reset JIT stats and snapshot VM/GC stat baselines right before forking so every
@@ -959,6 +1240,48 @@ run_single_input:;
     if (tn > 0) {
       g_trace_timeout_len = (size_t)tn < sizeof(g_trace_timeout_line) ? (size_t)tn : sizeof(g_trace_timeout_line) - 1;
     }
+  }
+
+  if (jit_diff_mode != 0) {
+    if (cruby_jit_diff_source_noisy(code, code_len)) {
+      cruby_cov_flush();
+      _exit(0);
+    }
+    char res_a[512], res_b[512];
+    int sig_a = 0, sig_b = 0;
+    /* Run interpreter first; skip JIT fork if interp times out, hits op budget,
+     * fails syntax, spawns threads, or hits OOM. */
+    int rc_a = run_jit_diff_child(code, code_len, 0, max_ops, timeout_ms, max_nofile,
+                                  no_seccomp, res_a, sizeof(res_a), &sig_a);
+    if (rc_a < 0) {
+      fprintf(stderr, "[BUG] [jit-diff] interp child crashed with signal %d\n", sig_a);
+      fflush(stderr);
+      abort();
+    }
+    if (rc_a != 0) {
+      cruby_cov_flush();
+      _exit(0);
+    }
+    int rc_b = run_jit_diff_child(code, code_len, jit_diff_mode, max_ops > 0 ? max_ops * 2 : 0,
+                                  timeout_ms, max_nofile, no_seccomp, res_b, sizeof(res_b), &sig_b);
+    if (rc_b < 0) {
+      fprintf(stderr, "[BUG] [jit-diff] %s child crashed with signal %d (interp succeeded: %s)\n",
+              jit_diff, sig_b, res_a);
+      fflush(stderr);
+      abort();
+    }
+    if (rc_b != 0) {
+      cruby_cov_flush();
+      _exit(0);
+    }
+    if (strcmp(res_a, res_b) != 0) {
+      fprintf(stderr, "[BUG] [jit-diff] interp vs %s mismatch:\n  interp: %s\n  %s:   %s\n",
+              jit_diff, res_a, jit_diff, res_b);
+      fflush(stderr);
+      abort();
+    }
+    cruby_cov_flush();
+    _exit(0);
   }
 
   redirect_stdio_devnull();
