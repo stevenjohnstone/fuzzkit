@@ -18,6 +18,7 @@ OUTPUT=""
 JIT_MODE="none"
 VM_CHECK="0"
 SLAB_SAN="${FUZZ_CRUBY_SLAB_SAN:-0}"
+WANT_LTO="${FUZZ_CRUBY_LTO:-0}"
 MAX_INPUT_SIZE="4096"
 ARCH=""
 AFL_PATH_DIR="${AFL_PATH:-/usr/local/lib/afl}"
@@ -31,6 +32,7 @@ while [ "$#" -gt 0 ]; do
     --jit) JIT_MODE="$2"; shift 2 ;;
     --vm-check) VM_CHECK="1"; shift ;;
     --slab-san) SLAB_SAN="1"; shift ;;
+    --lto) WANT_LTO="1"; shift ;;
     --max-input-size) MAX_INPUT_SIZE="$2"; shift 2 ;;
     --arch) ARCH="$2"; shift 2 ;;
     --afl-path) AFL_PATH_DIR="$2"; shift 2 ;;
@@ -140,7 +142,7 @@ else
      [ "${AFL_LLVM_BUG_ALLOCSIZE:-0}" = "1" ] || [ "${AFL_LLVM_BUG_SLACK:-0}" = "1" ]; then
     BUG_PASS_ON="1"
   fi
-  if [ -z "$ARCH" ] && [ "$BUG_PASS_ON" = "0" ] && [ "${FUZZ_CRUBY_LTO:-1}" = "1" ] && [ "${AFL_LLVM_ONLY_FSRV:-0}" != "1" ] && command -v afl-clang-lto >/dev/null 2>&1; then
+  if [ -z "$ARCH" ] && [ "$BUG_PASS_ON" = "0" ] && [ "$WANT_LTO" = "1" ] && [ "${AFL_LLVM_ONLY_FSRV:-0}" != "1" ] && command -v afl-clang-lto >/dev/null 2>&1; then
     CC_BIN="afl-clang-lto"
     USE_LTO="1"
   fi

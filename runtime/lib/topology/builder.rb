@@ -917,15 +917,17 @@ module RubyFuzzer
       env.merge!(bug_pass_afl_env(fspec))
       env["AFL_LLVM_ONLY_FSRV"] = "1" if afl_mode == "sand"
       env["AFL_LLVM_CMPLOG"] = "1" if afl_mode == "cmplog"
+      lto_enabled = afl_mode == "lto"
 
       if dry_run
         env_tokens = env.map { |k, v| "#{k}=#{v}" }
         env_str = env_tokens.empty? ? "" : "#{format_dry_run_tokens(env_tokens)} "
         arch_str = arch ? " --arch #{arch}" : ""
         vm_str = vm_check ? " --vm-check" : ""
+        lto_str = lto_enabled ? " --lto" : ""
         cflag_tokens = extra_cflags.flat_map { |f| ["--cflag", f] }
         cflag_str = cflag_tokens.empty? ? "" : " #{format_dry_run_tokens(cflag_tokens)}"
-        puts "#{env_str}build_cruby.sh --mode fuzz --ruby-dir #{Shellwords.escape(ruby_dir)} --jit #{jit_mode}#{arch_str}#{vm_str}#{cflag_str} --output #{Shellwords.escape(fspec.fetch('binary'))}"
+        puts "#{env_str}build_cruby.sh --mode fuzz --ruby-dir #{Shellwords.escape(ruby_dir)} --jit #{jit_mode}#{arch_str}#{vm_str}#{lto_str}#{cflag_str} --output #{Shellwords.escape(fspec.fetch('binary'))}"
         return
       end
 
@@ -935,6 +937,7 @@ module RubyFuzzer
         File.join(fuzz_root, "harnesses", "cruby", "cruby_exec.c"),
         File.join(fuzz_root, "harnesses", "cruby", "seccomp_sandbox.h"),
         File.join(fuzz_root, "harnesses", "cruby", "afl_denylist.txt"),
+        File.join(fuzz_root, "harnesses", "cruby", "patch_slab_san.rb"),
         build_cruby_sh,
         *patch_deps,
         *cflag_dep_files(extra_cflags),
@@ -969,6 +972,7 @@ module RubyFuzzer
       ]
       cmd.push("--arch", arch, "--afl-path", afl_path) if arch
       cmd << "--vm-check" if vm_check
+      cmd << "--lto" if lto_enabled
       extra_cflags.each { |flag| cmd.push("--cflag", flag) }
       run_env = env.dup
       run_env["AFL_PATH"] = afl_path if afl_path && !afl_path.empty?
