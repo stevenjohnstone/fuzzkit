@@ -587,6 +587,7 @@ redirect_stdio_devnull(void)
 
 static VALUE g_jit_diff_mod = Qnil;
 static ID g_jit_diff_run_id = 0;
+static ID g_jit_diff_opt_diff_id = 0;
 
 static int
 cruby_ident_char(unsigned char c)
@@ -648,6 +649,18 @@ jit_diff_call_body(VALUE arg)
   else if (c->jit_mode == 4) mode_sym = ID2SYM(rb_intern("compile_opts_off"));
   else if (c->jit_mode == 5) mode_sym = ID2SYM(rb_intern("tailcall_on"));
   return rb_funcall(g_jit_diff_mod, g_jit_diff_run_id, 2, code_str, mode_sym);
+}
+
+static VALUE
+jit_diff_opt_diff_body(VALUE arg)
+{
+  struct jit_diff_call_ctx *c = (struct jit_diff_call_ctx *)arg;
+  VALUE code_str = rb_utf8_str_new(c->code, (long)c->code_len);
+  VALUE mode_sym = Qnil;
+  if (c->jit_mode == 3) mode_sym = ID2SYM(rb_intern("peephole_off"));
+  else if (c->jit_mode == 4) mode_sym = ID2SYM(rb_intern("compile_opts_off"));
+  else if (c->jit_mode == 5) mode_sym = ID2SYM(rb_intern("tailcall_on"));
+  return rb_funcall(g_jit_diff_mod, g_jit_diff_opt_diff_id, 2, code_str, mode_sym);
 }
 
 /* Fork a clean child from the pre-eval COW snapshot, optionally enable YJIT/ZJIT,
@@ -1104,11 +1117,54 @@ main(int argc, char **argv)
         "    so = out.s.gsub(ADDR_RE, '0xA')\n"
         "    \"#{res}|OUT(#{so.bytesize}):#{so.byteslice(0, 48).inspect}\".b.gsub(ADDR_RE, '0xA')\n"
         "  end\n"
+        "  def self.collect_ops(ary, ops, catches, depth = 0)\n"
+        "    return if depth > 8 || ops.size > 256 || !ary.is_a?(Array) || ary.size < 14\n"
+        "    catches[0] += ary[11].size if ary[11].is_a?(Array)\n"
+        "    body = ary[13]\n"
+        "    return unless body.is_a?(Array)\n"
+        "    body.each do |ins|\n"
+        "      next unless ins.is_a?(Array)\n"
+        "      op = ins[0]\n"
+        "      ops << op if op.is_a?(Symbol)\n"
+        "      ins.each { |arg| collect_ops(arg, ops, catches, depth + 1) if arg.is_a?(Array) && arg[0].is_a?(String) && arg[0].start_with?('YARV') }\n"
+        "    end\n"
+        "  end\n"
+        "  def self.opt_diff(code, mode_sym)\n"
+        "    return nil unless code.valid_encoding?\n"
+        "    src = \"def __fuzz_run\\n#{code}\\nend\"\n"
+        "    opt_b = case mode_sym\n"
+        "            when :peephole_off then { peephole_optimization: false }\n"
+        "            when :compile_opts_off then { peephole_optimization: false, specialized_instruction: false, inline_const_cache: false, operands_unification: false }\n"
+        "            when :tailcall_on then { tailcall_optimization: true }\n"
+        "            else return nil\n"
+        "            end\n"
+        "    ia = RubyVM::InstructionSequence.compile(src, 'fuzz.rb', 'fuzz.rb', 1).to_a\n"
+        "    ib = RubyVM::InstructionSequence.compile(src, 'fuzz.rb', 'fuzz.rb', 1, opt_b).to_a\n"
+        "    oa = []; ob = []; ca = [0]; cb = [0]\n"
+        "    collect_ops(ia, oa, ca)\n"
+        "    collect_ops(ib, ob, cb)\n"
+        "    return nil if oa == ob\n"
+        "    delta = (ob.size - oa.size).abs\n"
+        "    m = oa.size < ob.size ? oa.size : ob.size\n"
+        "    i = 0\n"
+        "    while i < m\n"
+        "      delta += 1 if oa[i] != ob[i]\n"
+        "      i += 1\n"
+        "    end\n"
+        "    h = 2166136261\n"
+        "    (ob - oa).each { |s| s.name.each_byte { |b| h = ((h ^ b) * 16777619) & 0xffffffff } }\n"
+        "    h = ((h ^ 0xff) * 16777619) & 0xffffffff\n"
+        "    (oa - ob).each { |s| s.name.each_byte { |b| h = ((h ^ b) * 16777619) & 0xffffffff } }\n"
+        "    [delta, h, ca[0] + cb[0]]\n"
+        "  rescue Exception\n"
+        "    nil\n"
+        "  end\n"
         "end\n",
         &jd_state);
     if (jd_state == 0) {
       g_jit_diff_mod = rb_const_get(rb_cObject, rb_intern("FuzzJitDiff"));
       g_jit_diff_run_id = rb_intern("run");
+      g_jit_diff_opt_diff_id = rb_intern("opt_diff");
     } else {
       fprintf(stderr, "cruby_exec: failed to initialize FuzzJitDiff (state=%d)\n", jd_state);
       return 1;
@@ -1263,6 +1319,31 @@ run_single_input:;
     if (cruby_jit_diff_source_noisy(code, code_len)) {
       cruby_cov_flush();
       _exit(0);
+    }
+    /* For bytecode-compiler optimization modes (peephole / compile_opts / tailcall),
+     * inspect the compiled ISeqs first: skip inputs where the optimization made zero
+     * bytecode changes, and feed rewrite delta + opcode-diff hash into IJON! */
+    if (jit_diff_mode >= 3) {
+      struct jit_diff_call_ctx octx = { code, code_len, jit_diff_mode };
+      int od_state = 0;
+      VALUE od = rb_protect(jit_diff_opt_diff_body, (VALUE)&octx, &od_state);
+      if (od_state != 0) rb_set_errinfo(Qnil);
+      if (od_state != 0 || NIL_P(od) || !RB_TYPE_P(od, T_ARRAY) || RARRAY_LEN(od) < 3) {
+        cruby_cov_flush();
+        _exit(0);
+      }
+#ifdef PRISM_FUZZ_IJON
+      long delta = FIX2LONG(rb_ary_entry(od, 0));
+      long dhash = FIX2LONG(rb_ary_entry(od, 1));
+      long ncatch = FIX2LONG(rb_ary_entry(od, 2));
+      if (delta > 0) {
+        CRUBY_IJON_MAX(0x240u, (uint64_t)delta);
+        CRUBY_IJON_SET(0x241u, (uint32_t)dhash);
+        if (ncatch > 0) {
+          CRUBY_IJON_MAX(0x242u, (uint64_t)delta);
+        }
+      }
+#endif
     }
     char res_a[512], res_b[512];
     int sig_a = 0, sig_b = 0;
