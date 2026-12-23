@@ -18,8 +18,8 @@ fuzz_lib = File.expand_path("../lib", __dir__)
 $LOAD_PATH.unshift(fuzz_lib) unless $LOAD_PATH.include?(fuzz_lib)
 require "ruby_fuzzer"
 
-default_prism_ref = "c8bed4a27b52443d62ff79371280104f35a97ee5"
-default_ruby_ref = "397e482ef6edfa911d40ef2ac9ddd9f35326df90"
+DEFAULT_PRISM_REF = "c8bed4a27b52443d62ff79371280104f35a97ee5" unless defined?(DEFAULT_PRISM_REF)
+DEFAULT_RUBY_REF = "fc180bc9d38ad9b1970a6921a32ef2ca7ec96f12" unless defined?(DEFAULT_RUBY_REF)
 
 non_empty_env = ->(key) do
   val = ENV[key].to_s.strip
@@ -65,14 +65,14 @@ RubyFuzzer.campaign "cruby-diff-#{campaign_slug}", source_path: campaign_source 
 
   prism :prism_a,
         repo: non_empty_env.call("PRISM_REPO") || RubyFuzzer::CampaignDSL::PRISM_DEFAULT_REPO,
-        ref: non_empty_env.call("PRISM_REF") || (prism_dir ? nil : default_prism_ref),
+        ref: non_empty_env.call("PRISM_REF") || (prism_dir ? nil : DEFAULT_PRISM_REF),
         dir: prism_dir,
         patches: non_empty_env.call("PRISM_PATCHES") || (prism_dir ? "none" : "auto"),
         templates: non_empty_env.call("PRISM_TEMPLATES") || "auto"
 
   ruby :cruby,
        repo: non_empty_env.call("RUBY_REPO") || RubyFuzzer::CampaignDSL::RUBY_DEFAULT_REPO,
-       ref: non_empty_env.call("RUBY_REF") || (ruby_dir ? nil : default_ruby_ref),
+       ref: non_empty_env.call("RUBY_REF") || (ruby_dir ? nil : DEFAULT_RUBY_REF),
        dir: ruby_dir
 
   corpus_generator :corpus_cruby,
