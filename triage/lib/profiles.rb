@@ -255,7 +255,10 @@ module FuzzProfiles
     end
 
     def extra_triage_env
-      { "FUZZ_CRUBY_WALL_TIMEOUT_MS" => "0" }
+      {
+        "FUZZ_CRUBY_WALL_TIMEOUT_MS" => "0",
+        "FUZZ_CRUBY_TIMEOUT_MS" => "0"
+      }
     end
 
     def forward_worker_env_key?(key)
