@@ -724,7 +724,21 @@ run_jit_diff_child(const char *code, size_t code_len, int jit_mode,
       (void)setitimer(ITIMER_REAL, &wall_it, NULL);
     }
 
-    struct jit_diff_call_ctx ctx = { code, code_len, jit_mode };
+    int heap_bump = (jit_mode < 0);
+    if (heap_bump) {
+      /* Shift Ruby VWA size pools (40B/80B/160B/320B) by an odd number of slots
+       * before running the confirmation interp fork so any address-smuggling
+       * gadget (Object#to_s -> crc32/adler32/pack('m0')/regex/reverse) produces
+       * a different output and is rejected as non-deterministic. */
+      volatile VALUE bump_ary = rb_ary_new_capa(37);
+      for (int bi = 0; bi < 17; bi++) {
+        rb_ary_push(bump_ary, rb_obj_alloc(rb_cObject));
+        rb_ary_push(bump_ary, rb_str_new_cstr("heap_bump_shift_0123456789abcdef"));
+      }
+      (void)bump_ary;
+    }
+
+    struct jit_diff_call_ctx ctx = { code, code_len, heap_bump ? 0 : jit_mode };
     int state = 0;
     VALUE res = rb_protect(jit_diff_call_body, (VALUE)&ctx, &state);
     int budget_hit = (rb_fuzz_budget_hit != 0 || rb_fuzz_budget_trips > 0);
@@ -1373,6 +1387,16 @@ run_single_input:;
       _exit(0);
     }
     if (strcmp(res_a, res_b) != 0) {
+      /* Mismatch-only confirmation fork A2 (same interp mode, shifted Ruby heap):
+       * zero cost on passing inputs; eliminates address-smuggling and timing FPs. */
+      char res_a2[512];
+      int sig_a2 = 0;
+      int rc_a2 = run_jit_diff_child(code, code_len, -1, max_ops, timeout_ms, max_nofile,
+                                     no_seccomp, res_a2, sizeof(res_a2), &sig_a2);
+      if (rc_a2 != 0 || strcmp(res_a, res_a2) != 0) {
+        cruby_cov_flush();
+        _exit(0);
+      }
       fprintf(stderr, "[BUG] [jit-diff] interp vs %s mismatch:\n  interp: %s\n  %s:   %s\n",
               jit_diff, res_a, jit_diff, res_b);
       fflush(stderr);
