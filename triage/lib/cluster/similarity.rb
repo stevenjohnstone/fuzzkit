@@ -231,6 +231,8 @@ module FuzzClustering
         return diff_parse_y_dual_similarity(a, b)
       end
 
+      return 1.0 if a[:oracle].to_s.start_with?("jit_diff:") && a[:oracle] == b[:oracle]
+
       has_fa = a[:frame_norm2] > 0.0
       has_fb = b[:frame_norm2] > 0.0
       cov_both = a[:cov_available] && b[:cov_available]

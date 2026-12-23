@@ -280,6 +280,17 @@ module FuzzTriage
         end
       end
 
+      if invariant.nil? && defined?(FuzzTriage::Signature) &&
+         (jd_inv = FuzzTriage::Signature.extract_jit_diff_invariant(clean))
+        invariant_line = jd_inv
+        rest = jd_inv.sub(/\AINVARIANT\[jit_diff\]:\s*/, "")
+        invariant = {
+          "namespace" => "jit_diff",
+          "fields" => parse_kv_pairs(rest),
+          "detail" => {}
+        }
+      end
+
       symbolize_unsym_frames!(frames)
 
       raw_headline = invariant_line ||

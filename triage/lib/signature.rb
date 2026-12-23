@@ -168,9 +168,59 @@ module FuzzTriage
       line
     end
 
+    def summarize_jit_diff_outcome(raw_val)
+      s = raw_val.to_s.b.force_encoding(Encoding::UTF_8)
+      s = s.scrub("?").strip
+      return "UNKNOWN" if s.empty?
+      return "EXC:#{Regexp.last_match(1)}" if s =~ /\AEXC\|([^|]+)/
+
+      if s =~ /\AOK\|([^|]+)\|([^|]+)/
+        r1 = Regexp.last_match(1)
+        r2 = Regexp.last_match(2)
+        [r1, r2].each do |r|
+          return "CERR:#{Regexp.last_match(1)}" if r =~ /\ACERR:([^|,\]\s]+)/
+        end
+        t1 = r1[/\A([A-Za-z0-9_]+)/, 1] || "VAL"
+        return "OK:#{t1}"
+      end
+
+      s[/\A([A-Za-z0-9_]+)/, 1] || "UNKNOWN"
+    end
+
+    def extract_jit_diff_invariant(raw_output)
+      raw = raw_output.to_s.b
+      return nil unless raw.include?("[BUG] [jit-diff] interp vs ".b)
+
+      mode = nil
+      interp_val = nil
+      other_val = nil
+      raw.each_line("\n".b) do |raw_line|
+        s = raw_line.delete_suffix("\n".b).delete_suffix("\r".b)
+        if mode.nil?
+          if s =~ /\[BUG\] \[jit-diff\] interp vs ([A-Za-z0-9_]+) mismatch:/n
+            mode = Regexp.last_match(1)
+          end
+        elsif interp_val.nil? && s =~ /\A[ \t]*interp:[ \t]*(.+)\z/n
+          interp_val = Regexp.last_match(1)
+        elsif other_val.nil? && s =~ /\A[ \t]*#{Regexp.escape(mode)}:[ \t]*(.+)\z/n
+          other_val = Regexp.last_match(1)
+          break
+        end
+      end
+      return nil unless mode && interp_val && other_val
+
+      cls_a = summarize_jit_diff_outcome(interp_val)
+      cls_b = summarize_jit_diff_outcome(other_val)
+      "INVARIANT[jit_diff]: mode=#{mode} interp=#{cls_a} other=#{cls_b}"
+    end
+
     def normalized_payload(raw_output, siglines = 10)
       raw = raw_output.to_s.b
       return "".b if raw.empty?
+
+      if (jd_inv = extract_jit_diff_invariant(raw))
+        return "#{jd_inv}\n".b
+      end
 
       max_lines = siglines.to_i
       may_have_invariant = raw.include?(INV_PREFIX) || raw.include?(HANG_PREFIX)

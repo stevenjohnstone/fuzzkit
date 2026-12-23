@@ -46,6 +46,45 @@ sed -E \
   -e 's/[0-9]+ bytes//g' \
   -e 's/[0-9]+-byte//g' \
   | awk -v n="$SIGLINES" '
+      function jit_cls(s,   a, nparts, t) {
+        sub(/^[ \t]+/, "", s); sub(/[ \t\r]+$/, "", s)
+        if (s == "") return "UNKNOWN"
+        if (s ~ /^EXC\|/) {
+          split(s, a, "|")
+          return "EXC:" a[2]
+        }
+        if (s ~ /^OK\|/) {
+          nparts = split(s, a, "|")
+          if (nparts >= 2 && a[2] ~ /^CERR:/) {
+            t = a[2]; sub(/^CERR:/, "", t); sub(/[|,\] ].*$/, "", t)
+            return "CERR:" t
+          }
+          if (nparts >= 3 && a[3] ~ /^CERR:/) {
+            t = a[3]; sub(/^CERR:/, "", t); sub(/[|,\] ].*$/, "", t)
+            return "CERR:" t
+          }
+          t = a[2]; sub(/[^A-Za-z0-9_].*$/, "", t)
+          return "OK:" (t != "" ? t : "VAL")
+        }
+        t = s; sub(/[^A-Za-z0-9_].*$/, "", t)
+        return (t != "" ? t : "UNKNOWN")
+      }
+      !inv && !jd_mode && /\[BUG\] \[jit-diff\] interp vs [A-Za-z0-9_]+ mismatch:/ {
+        t = $0
+        sub(/^.*\[BUG\] \[jit-diff\] interp vs /, "", t)
+        sub(/ mismatch:.*$/, "", t)
+        jd_mode = t
+        next
+      }
+      !inv && jd_mode && !jd_a && /^[ \t]*interp:[ \t]*/ {
+        t = $0; sub(/^[ \t]*interp:[ \t]*/, "", t); jd_a = t
+        next
+      }
+      !inv && jd_mode && jd_a && !jd_b && $0 ~ ("^[ \t]*" jd_mode ":[ \t]*") {
+        t = $0; sub("^[ \t]*" jd_mode ":[ \t]*", "", t); jd_b = t
+        inv = "INVARIANT[jit_diff]: mode=" jd_mode " interp=" jit_cls(jd_a) " other=" jit_cls(jd_b)
+        next
+      }
       /^INVARIANT\[|^HANG\[stack\]: / && !inv { inv = $0 }
       /^panic: / && !inv && !seen_panic { seen_panic = 1; c = 0; delete lines }
       !inv && c < n { lines[++c] = $0 }

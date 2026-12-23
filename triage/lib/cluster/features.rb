@@ -394,6 +394,15 @@ module FuzzClustering
         Regexp.last_match(1)
       elsif ns == "stream_diff" || headline.start_with?("INVARIANT[stream_diff]:")
         "stream_diff"
+      elsif ns == "jit_diff" || headline.start_with?("INVARIANT[jit_diff]:")
+        fields = bucket.dig("symptom", "invariant", "fields")
+        if fields.is_a?(Hash) && !fields["mode"].to_s.empty?
+          "jit_diff:#{fields['mode']}:#{fields['interp']}_vs_#{fields['other']}"
+        elsif headline =~ /\AINVARIANT\[jit_diff\]:\s*mode=(\S+)\s+interp=(\S+)\s+other=(\S+)/
+          "jit_diff:#{Regexp.last_match(1)}:#{Regexp.last_match(2)}_vs_#{Regexp.last_match(3)}"
+        else
+          "jit_diff"
+        end
       elsif (ns == "cruby_pipeline" || headline.start_with?("INVARIANT[cruby_pipeline]:")) &&
             bucket.dig("symptom", "invariant", "fields", "kind").to_s != "internal_compile_error" &&
             !headline.include?("kind=internal_compile_error")
