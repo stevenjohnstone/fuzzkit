@@ -476,17 +476,7 @@ module PatchSlabSan
       src,
       "    if (RB_UNLIKELY(RB_FL_TEST_RAW(a, RUBY_FL_SHAREABLE)) &&\n" \
       "            !RB_FL_TEST_RAW(b, RUBY_FL_SHAREABLE)) {\n" \
-      "        GC_ASSERT(!gc_foreign_object_p(objspace, b));\n" \
-      "        struct heap_page *bpage = GET_HEAP_PAGE(b);\n" \
-      "        if (!_MARKED_IN_BITMAP(bpage->shref_bits, bpage, b)) {\n" \
-      "            _MARK_IN_BITMAP(bpage->shref_bits, bpage, b);\n" \
-      "            bpage->flags.has_shref_objects = TRUE;\n" \
-      "        }\n" \
-      "    }\n" \
-      "    else {\n" \
-      "        GC_ASSERT((!gc_foreign_object_p(objspace, a)) || RB_FL_TEST_RAW(a, RUBY_FL_SHAREABLE));\n" \
-      "        GC_ASSERT((!gc_foreign_object_p(objspace, b)) || RB_FL_TEST_RAW(b, RUBY_FL_SHAREABLE));\n" \
-      "    }",
+      "        GC_ASSERT(!gc_foreign_object_p(objspace, b));",
       <<~'C'.chomp
             if (RB_UNLIKELY(RB_FL_TEST_RAW(a, RUBY_FL_SHAREABLE)) &&
                     !RB_FL_TEST_RAW(b, RUBY_FL_SHAREABLE)) {
@@ -500,12 +490,16 @@ module PatchSlabSan
                            (void *)objspace, (void *)a);
                 }
         #endif
-                struct heap_page *bpage = GET_HEAP_PAGE(b);
-                if (!_MARKED_IN_BITMAP(bpage->shref_bits, bpage, b)) {
-                    _MARK_IN_BITMAP(bpage->shref_bits, bpage, b);
-                    bpage->flags.has_shref_objects = TRUE;
-                }
-            }
+      C
+    )
+
+    src = replace_once!(
+      src,
+      "    else {\n" \
+      "        GC_ASSERT((!gc_foreign_object_p(objspace, a)) || RB_FL_TEST_RAW(a, RUBY_FL_SHAREABLE));\n" \
+      "        GC_ASSERT((!gc_foreign_object_p(objspace, b)) || RB_FL_TEST_RAW(b, RUBY_FL_SHAREABLE));\n" \
+      "    }",
+      <<~'C'.chomp
             else {
                 GC_ASSERT((!gc_foreign_object_p(objspace, a)) || RB_FL_TEST_RAW(a, RUBY_FL_SHAREABLE));
                 GC_ASSERT((!gc_foreign_object_p(objspace, b)) || RB_FL_TEST_RAW(b, RUBY_FL_SHAREABLE));
