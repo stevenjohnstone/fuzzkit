@@ -91,7 +91,7 @@ diff --git a/gc.c b/gc.c
 diff --git a/gc/default/default.c b/gc/default/default.c
 --- a/gc/default/default.c
 +++ b/gc/default/default.c
-@@ -9082,6 +9082,13 @@ gc_start(rb_objspace_t *objspace, unsigned int reason)
+@@ -9134,6 +9134,13 @@ gc_start(rb_objspace_t *objspace, unsigned int reason)
      objspace->flags.immediate_sweep = !!(reason & GPR_FLAG_IMMEDIATE_SWEEP);
  
      if (ruby_gc_stressful) {
@@ -102,7 +102,7 @@ diff --git a/gc/default/default.c b/gc/default/default.c
 +            if (reason & GPR_FLAG_STRESS) return TRUE;
 +        }
 +#endif
-         int flag = FIXNUM_P(ruby_gc_stress_mode) ? FIX2INT(ruby_gc_stress_mode) : 0;
+         long flag = FIXNUM_P(ruby_gc_stress_mode) ? FIX2LONG(ruby_gc_stress_mode) : 0;
  
          if ((flag & (1 << gc_stress_no_major)) == 0) {
 @@ -13316,5 +13323,11 @@ static VALUE
