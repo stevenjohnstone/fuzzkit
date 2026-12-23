@@ -161,7 +161,7 @@ update:
 					if tcur != rev then ts.sub!(/^#{key} = "[^"]+"/, "#{key} = \"#{rev}\""); tchanged = true; puts("Updated #{tf} #{key} -> #{rev}") else puts("#{tf} #{key} already pinned to #{rev}") end; \
 				end; \
 				File.write(tf, ts) if tchanged; \
-			end' container/Containerfile "$$prism_rev" "$$ruby_rev" "$$mruby_rev" campaigns/*.rb && \
+			end' container/Containerfile.cruby "$$prism_rev" "$$ruby_rev" "$$mruby_rev" campaigns/*.rb && \
 		$(MAKE) docker-build RUBY_GIT_REF="$$ruby_rev" PRISM_GIT_REF="$$prism_rev"
 
 targets-sync topology-sync:
