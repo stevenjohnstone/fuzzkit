@@ -140,3 +140,12 @@ Ruby VMs (CRuby, ZRuby, etc.) deliberately detect PID changes after `fork()` and
 
 - **What goes wrong:** Seeding the VM's PRNG once during harness initialization *before* `__AFL_INIT()` (e.g. `srand(1)` in `*_fuzz_init()`) silently stops working in forked children — every `rand` call in the corpus re-seeds per child, tripping AFL++ calibration instability (`stability_check.rb` flags inputs containing `rand` as noisy even when `getrandom()` is stubbed).
 - **Mitigation:** Always run deterministic PRNG seeding **after** `__AFL_INIT()` in the forked child (e.g. `zruby_fuzz_after_fork()` in [`harnesses/zruby/zruby_fuzz.zig`](../harnesses/zruby/zruby_fuzz.zig), or per-child init in CRuby's `cruby_exec.c`), not in the pre-fork parent.
+
+### Stability Drops -> Queue Bloat -> ext4 Inode Exhaustion
+
+Stability is not just a signal-quality metric — on multi-worker, long-running hermetic campaigns, stability drops directly cause **queue bloat** and **ext4 inode exhaustion** long before disk bytes run out.
+
+- **What goes wrong:** When a harness has flaky coverage (for example, a tight wall-clock `ITIMER_REAL` under 20-worker CPU saturation preempting slow AFL++ calibration runs mid-execution and exiting `0` with a half-filled bitmap), AFL++ permanently marks thousands of edges in `var_byte_count` and keeps saving noisy-edge duplicates as "new" queue entries. Syncing amplifies that bloat across every worker (`20 workers × 118k queue files = 2.36M+ files`, plus `.state/` metadata and build trees).
+- **Observed failure mode:** On a default 64 GiB ext4 hermetic volume (~4.20M inodes), a 20-worker differential run with `ITIMER_REAL`-induced instability burned **3.54M / 4.20M inodes (85%) in 15 hours** while using only **24 GiB / 63 GiB (38%)** of disk space — heading straight for `ENOSPC` well before 48h and endangering post-run triage.
+- **How to diagnose:** Run [`bin/stability_check.rb`](../bin/stability_check.rb) (`./bin/stability_check.rb <workspace> --worker <id> --auto-drops 3`) to distinguish genuine per-input non-determinism from CPU-contention preemption, and check `df -i /ruby-fuzzer` alongside `df -h`.
+- **Mitigation:** Keep stability near ~99.9% by bounding execution with deterministic CPU-time (`ITIMER_VIRTUAL` / op-budget) while giving wall-clock `ITIMER_REAL` generous headroom (`timeout_ms * 4 + 1000` in [`harnesses/cruby/cruby_exec.c`](../harnesses/cruby/cruby_exec.c)) so scheduler preemption never truncates a coverage bitmap and exits `0`.
