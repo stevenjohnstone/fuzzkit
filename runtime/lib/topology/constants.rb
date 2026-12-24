@@ -139,7 +139,7 @@ module RubyFuzzer
         default_afl: "pcguard",
         supported_afl_modes: %w[pcguard sand cmplog],
         header_bytes: 4,
-        default_timeout_ms: "1000+",
+        default_timeout_ms: "1000",
         triage_group: "cruby_crash",
         verify_profile: ->(spec) { spec["arch"] ? "cruby_exec_#{spec['arch']}" : "cruby_exec" },
         coverage_source: ->(spec) { spec["ruby"] },

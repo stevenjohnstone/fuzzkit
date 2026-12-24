@@ -34,7 +34,7 @@ class CrubyExecTopologyTest < Minitest::Test
     assert_includes afl["env_prefix"], "PRISM_MUTATOR_HEADER_BYTES=4"
     assert_includes afl["env_prefix"], "PRISM_MUTATOR_RUNTIME=1"
     assert_includes afl["env_prefix"], "FUZZ_CRUBY_ENGINE=interp"
-    assert_includes afl["afl_args_pre_input"], "1000+"
+    assert_includes afl["afl_args_pre_input"], "1000"
     assert_includes afl["afl_args_pre_input"], "516"
 
     yjit_w = launch["workers"].find { |w| w["id"] == "yjit-1" }

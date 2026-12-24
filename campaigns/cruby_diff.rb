@@ -4,9 +4,9 @@
 # CRuby Behavioral Differential Campaign (`cruby-diff`):
 #   Hunts silent semantic divergences across CRuby execution & compiler modes
 #   using fork()-snapshot observational equivalence (FUZZ_CRUBY_JIT_DIFF):
-#     - FUZZ_DIFF_MODE=jit (default): 11 ZJIT + 9 YJIT workers (20 total)
+#     - FUZZ_DIFF_MODE=jit (default): 10 ZJIT + 8 YJIT workers (18 total)
 #     - FUZZ_DIFF_MODE=zjit | yjit | peephole | compile_opts | tailcall:
-#         all 20 workers focused on one seam (with zero-patch bytecode-diff
+#         all 18 workers focused on one seam (with zero-patch bytecode-diff
 #         IJON feedback for peephole / compile_opts / tailcall)
 #
 # Usage:
@@ -140,10 +140,10 @@ RubyFuzzer.campaign "cruby-diff-#{campaign_slug}", source_path: campaign_source 
 
   prefix_a = diff_mode == "jit" ? "zjit" : "diff"
   prefix_b = diff_mode == "jit" ? "yjit" : "diff"
-  b_offset = diff_mode == "jit" ? 0 : 9
+  b_offset = diff_mode == "jit" ? 0 : 8
 
   [
-    # Group A workers (z_mode — 9 secondary + main + large = 11 total)
+    # Group A workers (z_mode — 8 secondary + main + large = 10 total)
     { id: "#{prefix_a}-1", schedule: "fast",    mode: z_mode, env: { AFL_CUSTOM_MUTATOR_ONLY: "1", PRISM_MUTATOR_PROFILE: "semantic", PRISM_MUTATOR_BANDIT: "ucb1" },     color: "#9333ea" },
     { id: "#{prefix_a}-2", schedule: "explore", mode: z_mode, env: { AFL_CUSTOM_MUTATOR_ONLY: "1", PRISM_MUTATOR_PROFILE: "torture",  PRISM_MUTATOR_BANDIT: "thompson" }, color: "#d946ef" },
     { id: "#{prefix_a}-3", schedule: "coe",     mode: z_mode, env: { AFL_CUSTOM_MUTATOR_ONLY: "1", PRISM_MUTATOR_BANDIT: "exp3" },                                        color: "#e879f9" },
@@ -152,16 +152,14 @@ RubyFuzzer.campaign "cruby-diff-#{campaign_slug}", source_path: campaign_source 
     { id: "#{prefix_a}-6", schedule: "quad",    mode: z_mode, env: { AFL_CUSTOM_MUTATOR_ONLY: "1", PRISM_MUTATOR_PROFILE: "semantic", PRISM_MUTATOR_BANDIT: "exp3" },     color: "#a21caf" },
     { id: "#{prefix_a}-7", schedule: "explore", mode: z_mode, env: { AFL_CUSTOM_MUTATOR_ONLY: "1", PRISM_MUTATOR_PROFILE: "torture",  PRISM_MUTATOR_BANDIT: "ucb1" },     color: "#c026d3" },
     { id: "#{prefix_a}-8", schedule: "coe",     mode: z_mode, env: { AFL_CUSTOM_MUTATOR_ONLY: "1", PRISM_MUTATOR_BANDIT: "thompson" },                                    color: "#86198f" },
-    { id: "#{prefix_a}-9", schedule: "rare",    mode: z_mode, env: {},                                                                                                     color: "#6b21a8" },
-    # Group B workers (y_mode — 8 secondary + large = 9 total)
+    # Group B workers (y_mode — 7 secondary + large = 8 total)
     { id: "#{prefix_b}-#{b_offset + 1}", schedule: "explore", mode: y_mode, env: { AFL_CUSTOM_MUTATOR_ONLY: "1", PRISM_MUTATOR_BANDIT: "exp3" },                                        color: "#4f46e5" },
     { id: "#{prefix_b}-#{b_offset + 2}", schedule: "fast",    mode: y_mode, env: { AFL_CUSTOM_MUTATOR_ONLY: "1", PRISM_MUTATOR_PROFILE: "semantic", PRISM_MUTATOR_BANDIT: "ucb1" },     color: "#3b82f6" },
     { id: "#{prefix_b}-#{b_offset + 3}", schedule: "coe",     mode: y_mode, env: { AFL_CUSTOM_MUTATOR_ONLY: "1", PRISM_MUTATOR_PROFILE: "torture",  PRISM_MUTATOR_BANDIT: "thompson" }, color: "#0ea5e9" },
     { id: "#{prefix_b}-#{b_offset + 4}", schedule: "rare",    mode: y_mode, env: {},                                                                                                     color: "#38bdf8" },
     { id: "#{prefix_b}-#{b_offset + 5}", schedule: "quad",    mode: y_mode, env: { AFL_CUSTOM_MUTATOR_ONLY: "1", PRISM_MUTATOR_PROFILE: "semantic", PRISM_MUTATOR_BANDIT: "exp3" },     color: "#2563eb" },
     { id: "#{prefix_b}-#{b_offset + 6}", schedule: "fast",    mode: y_mode, env: { AFL_CUSTOM_MUTATOR_ONLY: "1", PRISM_MUTATOR_PROFILE: "torture",  PRISM_MUTATOR_BANDIT: "ucb1" },     color: "#1d4ed8" },
-    { id: "#{prefix_b}-#{b_offset + 7}", schedule: "explore", mode: y_mode, env: { AFL_CUSTOM_MUTATOR_ONLY: "1", PRISM_MUTATOR_BANDIT: "thompson" },                                    color: "#0284c7" },
-    { id: "#{prefix_b}-#{b_offset + 8}", schedule: "coe",     mode: y_mode, env: {},                                                                                                     color: "#0369a1" }
+    { id: "#{prefix_b}-#{b_offset + 7}", schedule: "explore", mode: y_mode, env: { AFL_CUSTOM_MUTATOR_ONLY: "1", PRISM_MUTATOR_BANDIT: "thompson" },                                    color: "#0284c7" }
   ].each do |w|
     w_env = w[:env].merge(FUZZ_CRUBY_JIT_DIFF: w[:mode])
     if w_env[:PRISM_MUTATOR_BANDIT]
