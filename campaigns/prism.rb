@@ -20,7 +20,7 @@ $LOAD_PATH.unshift(fuzz_lib) unless $LOAD_PATH.include?(fuzz_lib)
 require "ruby_fuzzer"
 
 DEFAULT_PRISM_REF = "c8bed4a27b52443d62ff79371280104f35a97ee5"
-DEFAULT_RUBY_REF = "fc180bc9d38ad9b1970a6921a32ef2ca7ec96f12"
+DEFAULT_RUBY_REF = "37ffba9a664888cc75125eafa0cdbafb3d40e5ab"
 
 non_empty_env = ->(key) do
   val = ENV[key].to_s.strip
