@@ -718,7 +718,10 @@ run_jit_diff_child(const char *code, size_t code_len, int jit_mode,
       (void)setitimer(ITIMER_VIRTUAL, &it, NULL);
       struct itimerval wall_it;
       memset(&wall_it, 0, sizeof(wall_it));
-      long wms = timeout_ms + 250;
+      /* Give wall-clock ITIMER_REAL generous headroom over CPU-time ITIMER_VIRTUAL
+       * so multi-worker CPU preemption doesn't kill a calibration run mid-exec
+       * and poison AFL++ var_byte_count; ITIMER_VIRTUAL bounds CPU work cleanly. */
+      long wms = timeout_ms * 4 + 1000;
       wall_it.it_value.tv_sec = wms / 1000;
       wall_it.it_value.tv_usec = (wms % 1000) * 1000;
       (void)setitimer(ITIMER_REAL, &wall_it, NULL);
