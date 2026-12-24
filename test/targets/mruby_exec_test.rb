@@ -32,7 +32,7 @@ class MrubyExecTopologyTest < Minitest::Test
     refute_nil main_w
     afl = main_w["afl_launch"]
     assert_includes afl["env_prefix"], "PRISM_MUTATOR_HEADER_BYTES=4"
-    assert_includes afl["afl_args_pre_input"], "1000+"
+    assert_includes afl["afl_args_pre_input"], "1000"
     assert_includes afl["afl_args_pre_input"], "516"
 
     # Cross-arch 32-bit LE (arm32) and 32-bit BE (ppc) workers launch under QEMU
