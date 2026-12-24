@@ -8,7 +8,7 @@ Index of publicly disclosed bugs found by fuzzing `ruby/prism`, CRuby (`parse.y`
 | --- | ---: | ---: | ---: | --- |
 | **ruby/prism** (standalone + mega sub-issues) | **141** | 141 | 0 | [ruby/prism](https://github.com/ruby/prism/issues?q=is%3Aissue+author%3Astevenjohnstone) |
 | **CRuby `parse.y`** | **16** | 16 | 0 | [bugs.ruby-lang.org](https://bugs.ruby-lang.org/issues?author_id=65750&set_filter=1&status_id=%2A) |
-| **CRuby `compile.c` / `prism_compile.c`** | **13** | 10 | 3 | [bugs.ruby-lang.org](https://bugs.ruby-lang.org/issues?author_id=65750&set_filter=1&status_id=%2A) |
+| **CRuby `compile.c` / `prism_compile.c`** | **13** | 13 | 0 | [bugs.ruby-lang.org](https://bugs.ruby-lang.org/issues?author_id=65750&set_filter=1&status_id=%2A) |
 | **CRuby Runtime / JIT** | **6** | 1 | 5 | [bugs.ruby-lang.org](https://bugs.ruby-lang.org/issues?author_id=65750&set_filter=1&status_id=%2A) |
 | **mruby/mruby** | **26** | 26 | 0 | [mruby/mruby](https://github.com/mruby/mruby/issues?q=is%3Aissue+author%3Astevenjohnstone) |
 | **ruby/psych** | **20** | 2 | 18 | [ruby/psych](https://github.com/ruby/psych/issues?q=is%3Aissue+author%3Astevenjohnstone) |
@@ -19,7 +19,7 @@ Index of publicly disclosed bugs found by fuzzing `ruby/prism`, CRuby (`parse.y`
 | **rack/rack** | **1** | 0 | 1 | [rack/rack](https://github.com/rack/rack/issues?q=is%3Aissue+author%3Astevenjohnstone) |
 | **ohler55/ox** | **1** | 1 | 0 | [ohler55/ox](https://github.com/ohler55/ox/issues?q=is%3Aissue+author%3Astevenjohnstone) |
 | **tenderlove/zruby** | **18** | 6 | 12 | [tenderlove/zruby](https://github.com/tenderlove/zruby/issues?q=is%3Aissue+author%3Astevenjohnstone) |
-| **Total Public** | **258** | **206** | **52** | |
+| **Total Public** | **258** | **209** | **49** | |
 
 > Note: excludes `ruby/prism` [#3730](https://github.com/ruby/prism/issues/3730) (*Fuzzer is broken*, build/tooling issue rather than a parser bug).
 
@@ -225,11 +225,11 @@ Index of publicly disclosed bugs found by fuzzing `ruby/prism`, CRuby (`parse.y`
 
 | Issue | Date | Status | Title |
 | --- | --- | --- | --- |
-| [#22770](https://bugs.ruby-lang.org/issues/22770) | 2026-12-13 | `Open` | `redo` inside `class` inside lambda default argument bypasses `rescue Exception` (uncaught `unexpected redo`) |
-| [#22769](https://bugs.ruby-lang.org/issues/22769) | 2026-12-13 | `Open` | `compile.c`: flip-flop + `case..in` triggers `argument stack underflow (-1)` and `SIGSEGV at 0x04` with `%r{...}o` |
+| [#22770](https://bugs.ruby-lang.org/issues/22770) | 2026-12-13 | `Closed` | `redo` inside `class` inside lambda default argument bypasses `rescue Exception` (uncaught `unexpected redo`) |
+| [#22769](https://bugs.ruby-lang.org/issues/22769) | 2026-12-13 | `Closed` | `compile.c`: flip-flop + `case..in` triggers `argument stack underflow (-1)` and `SIGSEGV at 0x04` with `%r{...}o` |
 | [#22768](https://bugs.ruby-lang.org/issues/22768) | 2026-12-13 | `Closed` | `prism_compile.c`: `binding.eval` leaks outer local across `module` boundary (OOB read / `SIGSEGV at 0xffffffffffffffe8`) |
 | [#22767](https://bugs.ruby-lang.org/issues/22767) | 2026-12-13 | `Closed` | `prism_compile.c`: `defined?(!x.b = 1)` segfaults (`Segmentation fault at 0x0`) or VM stack consistency error |
-| [#22766](https://bugs.ruby-lang.org/issues/22766) | 2026-12-13 | `Open` | `compile.c`: `return ... rescue` inside expression corrupts VM stack (`Segmentation fault at 0x10`) |
+| [#22766](https://bugs.ruby-lang.org/issues/22766) | 2026-12-13 | `Closed` | `compile.c`: `return ... rescue` inside expression corrupts VM stack (`Segmentation fault at 0x10`) |
 | [#22658](https://bugs.ruby-lang.org/issues/22658) | 2026-11-30 | `Closed` | `iseq_set_sequence: adjust bug 0 < 1` compiling `case when f; while _ && break; end; end` |
 | [#22647](https://bugs.ruby-lang.org/issues/22647) | 2026-11-26 | `Closed` | `argument stack underflow (-1)` Compiling `redo` Inside `for` Loop Target Index Expression |
 | [#22646](https://bugs.ruby-lang.org/issues/22646) | 2026-11-26 | `Closed` | parse.y: `argument stack underflow (-1)` on Braceless Hash Under `# shareable_constant_value: experimental_copy` |
