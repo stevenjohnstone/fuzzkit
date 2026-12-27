@@ -315,6 +315,16 @@ module RubyFuzzer
 
       if spec["dir"]
         d = spec["dir"]
+        in_container = File.exist?("/.dockerenv") || File.exist?("/run/.containerenv") || ENV["FUZZ_IN_CONTAINER"].to_s.strip == "1"
+        if d == default_oracle && !in_container && !File.directory?(d)
+          return write_json_atomic(state_path, {
+            "role" => role,
+            "mode" => "container_default",
+            "oracle_dir" => d,
+            "ruby_bin" => "/usr/local/bin/ruby",
+            "requested_ref" => spec["ref"]
+          }.compact)
+        end
         unless File.file?(File.join(d, "parse.c")) && File.file?(File.join(d, "libruby-static.a"))
           raise TopologyError, "Invalid RUBY_DIR '#{d}' (missing parse.c or libruby-static.a)"
         end
