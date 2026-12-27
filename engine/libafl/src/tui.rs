@@ -13,6 +13,7 @@ use ratatui::{
     Frame, Terminal,
 };
 use rusqlite::{Connection, OpenFlags};
+use serde::Serialize;
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader};
@@ -232,6 +233,68 @@ pub struct TuiSnapshot {
     pub unstable_entries: Vec<UnstableRow>,
     pub builds: Vec<BuildRow>,
     pub logs: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SnapshotSummary {
+    pub db_ready: bool,
+    pub workers_alive: usize,
+    pub workers_total: usize,
+    pub uptime_sec: u64,
+    pub total_execs: u64,
+    pub fleet_eps: f64,
+    pub max_edges: u64,
+    pub unique_blobs: usize,
+    pub open_clusters: usize,
+    pub fixed_clusters: usize,
+    pub total_crashes: usize,
+    pub total_rss_kb: u64,
+}
+
+pub fn summarize_snapshot(snap: &TuiSnapshot) -> SnapshotSummary {
+    let now = snap.loaded_at;
+    let workers_total = snap.workers.len();
+    let workers_alive = snap.workers.iter().filter(|w| w.is_alive(now)).count();
+
+    let min_start = snap
+        .workers
+        .iter()
+        .filter(|w| w.start_time > 0)
+        .map(|w| w.start_time)
+        .min()
+        .unwrap_or(0);
+    let uptime_sec = if min_start > 0 && now >= min_start {
+        now - min_start
+    } else {
+        0
+    };
+
+    let total_execs: u64 = snap.workers.iter().map(|w| w.execs).sum();
+    let fleet_eps: f64 = snap
+        .workers
+        .iter()
+        .filter(|w| w.is_alive(now))
+        .map(|w| w.execs_per_sec)
+        .sum();
+    let max_edges: u64 = snap.workers.iter().map(|w| w.edges).max().unwrap_or(0);
+    let open_clusters = snap.clusters.iter().filter(|c| c.status == "open").count();
+    let fixed_clusters = snap.clusters.iter().filter(|c| c.status == "fixed").count();
+    let total_rss_kb: u64 = snap.workers.iter().map(|w| w.rss_kb).sum();
+
+    SnapshotSummary {
+        db_ready: snap.db_ready,
+        workers_alive,
+        workers_total,
+        uptime_sec,
+        total_execs,
+        fleet_eps,
+        max_edges,
+        unique_blobs: snap.unique_blobs,
+        open_clusters,
+        fixed_clusters,
+        total_crashes: snap.total_crashes_db,
+        total_rss_kb,
+    }
 }
 
 pub struct TuiApp {
@@ -2803,6 +2866,48 @@ mod tests {
         assert_eq!(db, db_file);
         assert_eq!(logs_dir, Some(logs));
         assert_eq!(title.as_deref(), Some("custom"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn summarize_snapshot_serializes_populated_snapshot() {
+        let dir = temp_dir("summary");
+        let db_path = dir.join("corpus.db");
+        populate_test_db(&db_path);
+
+        let snap = load_snapshot(&db_path, None, LogSource::Libafl);
+        let summary = summarize_snapshot(&snap);
+
+        assert!(summary.db_ready);
+        assert_eq!(summary.workers_alive, 2);
+        assert_eq!(summary.workers_total, 2);
+        assert!(summary.uptime_sec >= 60);
+        assert_eq!(summary.total_execs, 5400); // 3000 + 2400
+        assert!((summary.fleet_eps - 3000.0).abs() < 1e-6); // 1700.0 + 1300.0
+        assert_eq!(summary.max_edges, 1480); // max(1300, 1480)
+        assert_eq!(summary.unique_blobs, 4);
+        assert_eq!(summary.open_clusters, 1);
+        assert_eq!(summary.fixed_clusters, 1);
+        assert_eq!(summary.total_crashes, 2);
+        assert_eq!(summary.total_rss_kb, 384_000); // 128_000 + 256_000
+
+        let json = serde_json::to_string(&summary).expect("serialize SnapshotSummary");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&json).expect("parse SnapshotSummary JSON");
+
+        assert_eq!(parsed["db_ready"], true);
+        assert_eq!(parsed["workers_alive"], 2);
+        assert_eq!(parsed["workers_total"], 2);
+        assert_eq!(parsed["uptime_sec"], summary.uptime_sec);
+        assert_eq!(parsed["total_execs"], 5400);
+        assert_eq!(parsed["fleet_eps"], 3000.0);
+        assert_eq!(parsed["max_edges"], 1480);
+        assert_eq!(parsed["unique_blobs"], 4);
+        assert_eq!(parsed["open_clusters"], 1);
+        assert_eq!(parsed["fixed_clusters"], 1);
+        assert_eq!(parsed["total_crashes"], 2);
+        assert_eq!(parsed["total_rss_kb"], 384_000);
 
         let _ = fs::remove_dir_all(&dir);
     }

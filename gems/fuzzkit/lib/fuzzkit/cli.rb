@@ -56,7 +56,7 @@ module FuzzKit
           triage <harness.rb> [crashes_dir]   Deduplicate & cluster crashes (--markdown / --json)
           tmin <harness.rb> <crash_file>      Minimize a crash input with afl-tmin
           status [out_dir]                    Summarize LibAFL corpus.db worker_stats
-          tui [out_dir]                       Open interactive ratatui dashboard for workspace
+          tui [out_dir]                       Open Campaigns Hub TUI (host) or ratatui dashboard for workspace
           cov <harness.rb> [corpus_dir]       Collect Ruby line/branch coverage over corpus
       USAGE
     end
@@ -307,7 +307,13 @@ module FuzzKit
     end
 
     def cmd_tui
-      dir = @argv.shift || ".fuzzkit/out"
+      has_explicit_dir = @argv.first && !@argv.first.start_with?("-")
+      if !in_container? && !has_explicit_dir
+        tui_hub = locate_tui_hub_script
+        exec(RbConfig.ruby, tui_hub, *@argv) if tui_hub
+      end
+
+      dir = has_explicit_dir ? @argv.shift : ".fuzzkit/out"
       libafl_bin = locate_libafl_bin
       abort("fuzzkit-libafl not found (set FUZZKIT_LIBAFL_BIN or run inside ruby-fuzzer container)") unless libafl_bin
 
@@ -338,6 +344,15 @@ module FuzzKit
       else
         exec({ "FUZZKIT_COV_DIR" => target }, RbConfig.ruby, harness)
       end
+    end
+
+    def locate_tui_hub_script
+      framework_lib = FuzzKit.locate_framework_lib
+      candidates = [
+        framework_lib ? File.expand_path("../bin/tui.rb", framework_lib) : nil,
+        File.expand_path("../../../../bin/tui.rb", __dir__)
+      ].compact.uniq
+      candidates.find { |p| File.file?(p) }
     end
 
     def locate_libafl_bin

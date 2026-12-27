@@ -83,6 +83,14 @@ enum Command {
         #[arg(long, default_value_t = 500)]
         refresh_ms: u64,
     },
+    /// Print a compact JSON summary of a corpus.db workspace for host discovery TUIs
+    Snapshot {
+        /// Workspace directory or corpus.db path (auto-discovers ./corpus.db or ./.fuzzkit/out/corpus.db if omitted)
+        target: Option<PathBuf>,
+        /// Optional explicit path to SQLite WAL corpus database
+        #[arg(long)]
+        db: Option<PathBuf>,
+    },
 }
 
 fn main() {
@@ -135,6 +143,18 @@ fn main() {
             let (resolved_db, resolved_logs, resolved_title) =
                 tui::resolve_tui_target(target, db, logs_dir, title);
             tui::run_tui(resolved_db, resolved_logs, resolved_title, refresh_ms)
+        }
+        Command::Snapshot { target, db } => {
+            let (resolved_db, _, _) = tui::resolve_tui_target(target, db, None, None);
+            let snap = tui::load_snapshot(&resolved_db, None, tui::LogSource::Libafl);
+            let summary = tui::summarize_snapshot(&snap);
+            match serde_json::to_string(&summary) {
+                Ok(json) => {
+                    println!("{json}");
+                    Ok(())
+                }
+                Err(e) => Err(format!("serialize snapshot summary: {e}")),
+            }
         }
     };
 
@@ -277,6 +297,34 @@ mod tests {
                 assert_eq!(refresh_ms, 250);
             }
             _ => panic!("expected Command::Tui"),
+        }
+    }
+
+    #[test]
+    fn cli_parses_snapshot_target_and_db_flag() {
+        let with_target = Cli::try_parse_from(["fuzzkit-libafl", "snapshot", "/tmp/fuzz"])
+            .expect("snapshot with target should parse");
+        match with_target.cmd {
+            Command::Snapshot { target, db } => {
+                assert_eq!(target, Some(PathBuf::from("/tmp/fuzz")));
+                assert!(db.is_none());
+            }
+            _ => panic!("expected Command::Snapshot"),
+        }
+
+        let with_db = Cli::try_parse_from([
+            "fuzzkit-libafl",
+            "snapshot",
+            "--db",
+            "/tmp/fuzz/corpus.db",
+        ])
+        .expect("snapshot with --db should parse");
+        match with_db.cmd {
+            Command::Snapshot { target, db } => {
+                assert!(target.is_none());
+                assert_eq!(db, Some(PathBuf::from("/tmp/fuzz/corpus.db")));
+            }
+            _ => panic!("expected Command::Snapshot"),
         }
     }
 }
