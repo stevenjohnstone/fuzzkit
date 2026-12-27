@@ -22,12 +22,15 @@ use std::time::{Duration, Instant};
 const MAX_SPARKLINE_POINTS: usize = 80;
 const MAX_LOG_LINES: usize = 200;
 const PREVIEW_MAX_BYTES: usize = 512;
+const UNSTABLE_TABLE_PREVIEW_BYTES: usize = 64;
+const UNSTABLE_DETAIL_PREVIEW_BYTES: usize = 2048;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TabKind {
     Fleet,
     Clusters,
-    StabilityBuilds,
+    Stability,
+    Builds,
     Logs,
 }
 
@@ -36,16 +39,18 @@ impl TabKind {
         match self {
             TabKind::Fleet => 0,
             TabKind::Clusters => 1,
-            TabKind::StabilityBuilds => 2,
-            TabKind::Logs => 3,
+            TabKind::Stability => 2,
+            TabKind::Builds => 3,
+            TabKind::Logs => 4,
         }
     }
 
     fn next(self) -> Self {
         match self {
             TabKind::Fleet => TabKind::Clusters,
-            TabKind::Clusters => TabKind::StabilityBuilds,
-            TabKind::StabilityBuilds => TabKind::Logs,
+            TabKind::Clusters => TabKind::Stability,
+            TabKind::Stability => TabKind::Builds,
+            TabKind::Builds => TabKind::Logs,
             TabKind::Logs => TabKind::Fleet,
         }
     }
@@ -54,8 +59,9 @@ impl TabKind {
         match self {
             TabKind::Fleet => TabKind::Logs,
             TabKind::Clusters => TabKind::Fleet,
-            TabKind::StabilityBuilds => TabKind::Clusters,
-            TabKind::Logs => TabKind::StabilityBuilds,
+            TabKind::Stability => TabKind::Clusters,
+            TabKind::Builds => TabKind::Stability,
+            TabKind::Logs => TabKind::Builds,
         }
     }
 }
@@ -188,12 +194,14 @@ pub struct UnstableRow {
     pub id: i64,
     pub worker: String,
     pub fuzzer: String,
+    pub build_id: Option<i64>,
     pub unstable_edges: i64,
     pub unstable_edge_ids: Option<String>,
     pub quarantined: bool,
     pub trace_hash: Option<i64>,
     pub len: i64,
     pub preview: String,
+    pub detail_preview: String,
 }
 
 #[derive(Debug, Clone)]
@@ -244,8 +252,12 @@ pub struct TuiApp {
     pub crash_state: TableState,
     pub cluster_drilled: bool,
 
-    // Stability & Builds tab state
+    // Stability tab state
     pub unstable_state: TableState,
+    pub show_unstable_detail: bool,
+    pub unstable_preview_scroll: u16,
+
+    // Builds tab state
     pub build_state: TableState,
 
     // Logs tab state
@@ -277,6 +289,8 @@ impl TuiApp {
             crash_state: TableState::default(),
             cluster_drilled: false,
             unstable_state: TableState::default(),
+            show_unstable_detail: false,
+            unstable_preview_scroll: 0,
             build_state: TableState::default(),
             log_source: LogSource::Libafl,
             log_scroll: 0,
@@ -296,6 +310,10 @@ impl TuiApp {
         clamp_table_state(&mut self.worker_state, self.snapshot.workers.len());
         clamp_table_state(&mut self.cluster_state, self.snapshot.clusters.len());
         clamp_table_state(&mut self.unstable_state, self.snapshot.unstable_entries.len());
+        if self.snapshot.unstable_entries.is_empty() {
+            self.show_unstable_detail = false;
+            self.unstable_preview_scroll = 0;
+        }
         clamp_table_state(&mut self.build_state, self.snapshot.builds.len());
 
         let crash_len = self.selected_cluster_crashes().len();
@@ -337,6 +355,16 @@ impl TuiApp {
         }
     }
 
+    fn selected_unstable(&self) -> Option<&UnstableRow> {
+        let idx = self.unstable_state.selected()?;
+        self.snapshot.unstable_entries.get(idx)
+    }
+
+    fn selected_build(&self) -> Option<&BuildRow> {
+        let idx = self.build_state.selected()?;
+        self.snapshot.builds.get(idx)
+    }
+
     pub fn handle_key(&mut self, key: KeyEvent) {
         if key.kind != KeyEventKind::Press {
             return;
@@ -352,15 +380,17 @@ impl TuiApp {
             }
             KeyCode::Char('1') => self.active_tab = TabKind::Fleet,
             KeyCode::Char('2') => self.active_tab = TabKind::Clusters,
-            KeyCode::Char('3') => self.active_tab = TabKind::StabilityBuilds,
-            KeyCode::Char('4') => self.active_tab = TabKind::Logs,
+            KeyCode::Char('3') => self.active_tab = TabKind::Stability,
+            KeyCode::Char('4') => self.active_tab = TabKind::Builds,
+            KeyCode::Char('5') => self.active_tab = TabKind::Logs,
             KeyCode::Tab => self.active_tab = self.active_tab.next(),
             KeyCode::BackTab => self.active_tab = self.active_tab.prev(),
             KeyCode::Char('r') => self.refresh(),
             _ => match self.active_tab {
                 TabKind::Fleet => self.handle_fleet_key(key.code),
                 TabKind::Clusters => self.handle_clusters_key(key.code),
-                TabKind::StabilityBuilds => self.handle_stability_key(key.code),
+                TabKind::Stability => self.handle_stability_key(key.code),
+                TabKind::Builds => self.handle_builds_key(key.code),
                 TabKind::Logs => self.handle_logs_key(key.code),
             },
         }
@@ -454,10 +484,61 @@ impl TuiApp {
     fn handle_stability_key(&mut self, code: KeyCode) {
         let n = self.snapshot.unstable_entries.len();
         match code {
-            KeyCode::Char('j') | KeyCode::Down => move_selection(&mut self.unstable_state, n, 1),
-            KeyCode::Char('k') | KeyCode::Up => move_selection(&mut self.unstable_state, n, -1),
-            KeyCode::PageDown => move_selection(&mut self.unstable_state, n, 10),
-            KeyCode::PageUp => move_selection(&mut self.unstable_state, n, -10),
+            KeyCode::Char('j') | KeyCode::Down => {
+                move_selection(&mut self.unstable_state, n, 1);
+                self.unstable_preview_scroll = 0;
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                move_selection(&mut self.unstable_state, n, -1);
+                self.unstable_preview_scroll = 0;
+            }
+            KeyCode::PageDown => {
+                if self.show_unstable_detail {
+                    self.unstable_preview_scroll = self.unstable_preview_scroll.saturating_add(5);
+                } else {
+                    move_selection(&mut self.unstable_state, n, 10);
+                }
+            }
+            KeyCode::PageUp => {
+                if self.show_unstable_detail {
+                    self.unstable_preview_scroll = self.unstable_preview_scroll.saturating_sub(5);
+                } else {
+                    move_selection(&mut self.unstable_state, n, -10);
+                }
+            }
+            KeyCode::Char('J') => {
+                if self.show_unstable_detail {
+                    self.unstable_preview_scroll = self.unstable_preview_scroll.saturating_add(1);
+                }
+            }
+            KeyCode::Char('K') => {
+                if self.show_unstable_detail {
+                    self.unstable_preview_scroll = self.unstable_preview_scroll.saturating_sub(1);
+                }
+            }
+            KeyCode::Enter => {
+                if !self.snapshot.unstable_entries.is_empty() {
+                    self.show_unstable_detail = !self.show_unstable_detail;
+                    self.unstable_preview_scroll = 0;
+                }
+            }
+            KeyCode::Esc => {
+                if self.show_unstable_detail {
+                    self.show_unstable_detail = false;
+                    self.unstable_preview_scroll = 0;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_builds_key(&mut self, code: KeyCode) {
+        let n = self.snapshot.builds.len();
+        match code {
+            KeyCode::Char('j') | KeyCode::Down => move_selection(&mut self.build_state, n, 1),
+            KeyCode::Char('k') | KeyCode::Up => move_selection(&mut self.build_state, n, -1),
+            KeyCode::PageDown => move_selection(&mut self.build_state, n, 10),
+            KeyCode::PageUp => move_selection(&mut self.build_state, n, -10),
             _ => {}
         }
     }
@@ -798,7 +879,7 @@ fn query_snapshot(conn: &Connection, snap: &mut TuiSnapshot) -> Result<(), Strin
     {
         let mut stmt = conn
             .prepare(
-                "SELECT e.id, e.worker, e.fuzzer, e.unstable_edges, e.unstable_edge_ids,
+                "SELECT e.id, e.worker, e.fuzzer, e.build_id, e.unstable_edges, e.unstable_edge_ids,
                         e.quarantined, e.trace_hash, b.len, b.data
                  FROM entries e
                  JOIN blobs b ON b.sha256 = e.sha256
@@ -809,17 +890,19 @@ fn query_snapshot(conn: &Connection, snap: &mut TuiSnapshot) -> Result<(), Strin
             .map_err(|e| format!("unstable_entries prepare: {e}"))?;
         let rows = stmt
             .query_map([], |r| {
-                let data: Vec<u8> = r.get(8)?;
+                let data: Vec<u8> = r.get(9)?;
                 Ok(UnstableRow {
                     id: r.get(0)?,
                     worker: r.get(1)?,
                     fuzzer: r.get(2)?,
-                    unstable_edges: r.get(3)?,
-                    unstable_edge_ids: r.get(4)?,
-                    quarantined: r.get::<_, i64>(5)? != 0,
-                    trace_hash: r.get(6)?,
-                    len: r.get(7)?,
-                    preview: format_preview(&data, 128),
+                    build_id: r.get(3)?,
+                    unstable_edges: r.get(4)?,
+                    unstable_edge_ids: r.get(5)?,
+                    quarantined: r.get::<_, i64>(6)? != 0,
+                    trace_hash: r.get(7)?,
+                    len: r.get(8)?,
+                    preview: format_preview(&data, UNSTABLE_TABLE_PREVIEW_BYTES),
+                    detail_preview: format_preview(&data, UNSTABLE_DETAIL_PREVIEW_BYTES),
                 })
             })
             .map_err(|e| format!("unstable_entries query: {e}"))?;
@@ -1284,7 +1367,8 @@ pub fn render(f: &mut Frame, app: &mut TuiApp) {
         match app.active_tab {
             TabKind::Fleet => render_fleet_tab(f, app, root[1]),
             TabKind::Clusters => render_clusters_tab(f, app, root[1]),
-            TabKind::StabilityBuilds => render_stability_builds_tab(f, app, root[1]),
+            TabKind::Stability => render_stability_tab(f, app, root[1]),
+            TabKind::Builds => render_builds_tab(f, app, root[1]),
             TabKind::Logs => render_logs_tab(f, app, root[1]),
         }
     }
@@ -1314,8 +1398,9 @@ fn render_header(f: &mut Frame, app: &TuiApp, area: Rect) {
     let titles = [
         "[1] Fleet",
         "[2] Clusters",
-        "[3] Stability & Builds",
-        "[4] Logs",
+        "[3] Stability",
+        "[4] Builds",
+        "[5] Logs",
     ]
     .iter()
     .map(|t| Line::from(*t))
@@ -1377,7 +1462,7 @@ fn render_waiting(f: &mut Frame, app: &TuiApp, area: Rect) {
     }
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
-        "Tip: Press [4] to tail logs while the campaign initializes, or [q] to quit.",
+        "Tip: Press [5] to tail logs while the campaign initializes, or [q] to quit.",
         Style::default().fg(Color::DarkGray),
     )));
 
@@ -1935,13 +2020,17 @@ fn render_cluster_preview(f: &mut Frame, app: &TuiApp, area: Rect) {
     f.render_widget(sample_widget, rchunks[1]);
 }
 
-fn render_stability_builds_tab(f: &mut Frame, app: &mut TuiApp, area: Rect) {
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Percentage(60), Constraint::Percentage(40)])
-        .split(area);
+fn render_stability_tab(f: &mut Frame, app: &mut TuiApp, area: Rect) {
+    let (table_area, detail_area) = if app.show_unstable_detail {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+            .split(area);
+        (chunks[0], Some(chunks[1]))
+    } else {
+        (area, None)
+    };
 
-    // Top: Unstable Entries
     let header = Row::new([
         "ID",
         "WORKER",
@@ -2005,21 +2094,108 @@ fn render_stability_builds_tab(f: &mut Frame, app: &mut TuiApp, area: Rect) {
         Constraint::Min(14),
     ];
 
+    let title = if app.show_unstable_detail {
+        format!(
+            " Unstable Entries (top {}) [Enter/Esc: close preview] ",
+            app.snapshot.unstable_entries.len()
+        )
+    } else {
+        format!(
+            " Unstable Entries (top {}) [Enter: preview input] ",
+            app.snapshot.unstable_entries.len()
+        )
+    };
+
     let unstable_table = Table::new(rows, widths)
         .header(header)
-        .block(Block::default().borders(Borders::ALL).title(format!(
-            " Unstable Entries (top {}) ",
-            app.snapshot.unstable_entries.len()
-        )))
+        .block(Block::default().borders(Borders::ALL).title(title))
         .row_highlight_style(
             Style::default()
                 .bg(Color::DarkGray)
                 .add_modifier(Modifier::BOLD),
         )
         .highlight_symbol("▶ ");
-    f.render_stateful_widget(unstable_table, chunks[0], &mut app.unstable_state);
+    f.render_stateful_widget(unstable_table, table_area, &mut app.unstable_state);
 
-    // Bottom: Registered Builds
+    if let Some(detail_rect) = detail_area {
+        render_unstable_detail(f, app, detail_rect);
+    }
+}
+
+fn render_unstable_detail(f: &mut Frame, app: &TuiApp, area: Rect) {
+    let Some(u) = app.selected_unstable() else {
+        let p = Paragraph::new("(no unstable entry selected)").block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title(" Unstable Input Preview "),
+        );
+        f.render_widget(p, area);
+        return;
+    };
+
+    let trace = u
+        .trace_hash
+        .map(|h| format!("0x{:016x}", h as u64))
+        .unwrap_or_else(|| "-".to_string());
+    let quar = if u.quarantined { "yes" } else { "no" };
+    let build_str = format_opt_build(u.build_id);
+    let edges = u.unstable_edge_ids.as_deref().unwrap_or("-");
+
+    let mut lines: Vec<Line> = vec![
+        Line::from(vec![
+            Span::styled(
+                format!("Entry #{}", u.id),
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!(
+                    " | worker={} | fuzzer={} | build={} | len={}B | noisy={} | quarantined={} | trace_hash={}",
+                    u.worker, u.fuzzer, build_str, u.len, u.unstable_edges, quar, trace
+                ),
+                Style::default().fg(Color::White),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled("Noisy edge IDs: ", Style::default().fg(Color::DarkGray)),
+            Span::styled(edges, Style::default().fg(Color::Yellow)),
+        ]),
+        Line::from(Span::styled(
+            "── ASCII Preview ──",
+            Style::default().fg(Color::DarkGray),
+        )),
+    ];
+
+    for preview_line in u.detail_preview.lines() {
+        lines.push(Line::from(preview_line.to_string()));
+    }
+
+    let scroll_hint = if app.unstable_preview_scroll > 0 {
+        format!(" [scroll: +{}, J/K/PgUp/PgDn] ", app.unstable_preview_scroll)
+    } else {
+        " [J/K/PgUp/PgDn: scroll] ".to_string()
+    };
+
+    let detail = Paragraph::new(lines)
+        .wrap(Wrap { trim: false })
+        .scroll((app.unstable_preview_scroll, 0))
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::Cyan))
+                .title(format!(" Unstable Input Preview{scroll_hint}")),
+        );
+    f.render_widget(detail, area);
+}
+
+fn render_builds_tab(f: &mut Frame, app: &mut TuiApp, area: Rect) {
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+        .split(area);
+
+    // Top: Navigable Builds table
     let now = app.snapshot.loaded_at;
     let bheader = Row::new(["ID", "FUZZER", "BINARY SHA", "FUZZKIT", "AGE", "TARGET VERSIONS"]).style(
         Style::default()
@@ -2066,8 +2242,84 @@ fn render_stability_builds_tab(f: &mut Frame, app: &mut TuiApp, area: Rect) {
                 .borders(Borders::ALL)
                 .title(format!(" Registered Builds ({}) ", app.snapshot.builds.len())),
         )
-        .row_highlight_style(Style::default().bg(Color::DarkGray));
-    f.render_stateful_widget(builds_table, chunks[1], &mut app.build_state);
+        .row_highlight_style(
+            Style::default()
+                .bg(Color::DarkGray)
+                .add_modifier(Modifier::BOLD),
+        )
+        .highlight_symbol("▶ ");
+    f.render_stateful_widget(builds_table, chunks[0], &mut app.build_state);
+
+    // Bottom: Selected Build Detail pane
+    render_build_detail(f, app, chunks[1]);
+}
+
+fn render_build_detail(f: &mut Frame, app: &TuiApp, area: Rect) {
+    let Some(b) = app.selected_build() else {
+        let p = Paragraph::new("(no build selected)").block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title(" Build Detail "),
+        );
+        f.render_widget(p, area);
+        return;
+    };
+
+    let now = app.snapshot.loaded_at;
+    let age = if b.created_at > 0 && now >= b.created_at as u64 {
+        format!("{} ago", format_duration(now - b.created_at as u64))
+    } else {
+        "-".to_string()
+    };
+    let fk = b.fuzzkit_commit.as_deref().unwrap_or("-");
+    let pretty_versions = serde_json::from_str::<serde_json::Value>(&b.target_versions)
+        .and_then(|v| serde_json::to_string_pretty(&v))
+        .unwrap_or_else(|_| b.target_versions.clone());
+
+    let mut lines: Vec<Line> = vec![
+        Line::from(vec![
+            Span::styled("Build: ", Style::default().fg(Color::DarkGray)),
+            Span::styled(
+                format!("#{} ({})", b.id, b.fuzzer),
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled("binary_sha256: ", Style::default().fg(Color::DarkGray)),
+            Span::styled(b.binary_sha256.clone(), Style::default().fg(Color::White)),
+        ]),
+        Line::from(vec![
+            Span::styled("fuzzkit_commit: ", Style::default().fg(Color::DarkGray)),
+            Span::styled(fk.to_string(), Style::default().fg(Color::Yellow)),
+            Span::styled("   created_at: ", Style::default().fg(Color::DarkGray)),
+            Span::styled(
+                format!("{} ({})", b.created_at, age),
+                Style::default().fg(Color::White),
+            ),
+        ]),
+        Line::from(Span::styled(
+            "target_versions:",
+            Style::default().fg(Color::DarkGray),
+        )),
+    ];
+
+    for vline in pretty_versions.lines() {
+        lines.push(Line::from(Span::styled(
+            format!("  {vline}"),
+            Style::default().fg(Color::Green),
+        )));
+    }
+
+    let detail = Paragraph::new(lines)
+        .wrap(Wrap { trim: false })
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title(format!(" Build #{} Detail ", b.id)),
+        );
+    f.render_widget(detail, area);
 }
 
 fn render_logs_tab(f: &mut Frame, app: &TuiApp, area: Rect) {
@@ -2123,7 +2375,8 @@ fn render_footer(f: &mut Frame, app: &TuiApp, area: Rect) {
                 "j/k:select cluster  Enter:drill crashes  ".to_string()
             }
         }
-        TabKind::StabilityBuilds => "j/k:select unstable entry  ".to_string(),
+        TabKind::Stability => "j/k:select  Enter:preview input  Esc:close  ".to_string(),
+        TabKind::Builds => "j/k:select build  ".to_string(),
         TabKind::Logs => format!(
             "l:switch({})  j/k/PgUp/PgDn:scroll  G:bottom  ",
             app.log_source.toggle().filename()
@@ -2132,7 +2385,7 @@ fn render_footer(f: &mut Frame, app: &TuiApp, area: Rect) {
 
     let footer = Paragraph::new(Line::from(vec![
         Span::styled(
-            " 1-4/Tab:tabs  ",
+            " 1-5/Tab:tabs  ",
             Style::default().fg(Color::Cyan),
         ),
         Span::styled(ctx, Style::default().fg(Color::Gray)),
@@ -2369,6 +2622,8 @@ mod tests {
         assert_eq!(snap.unstable_entries.len(), 1);
         assert_eq!(snap.unstable_entries[0].unstable_edges, 3);
         assert!(snap.unstable_entries[0].quarantined);
+        assert!(snap.unstable_entries[0].build_id.is_some());
+        assert!(snap.unstable_entries[0].detail_preview.contains("def foo; 1 + 2; end"));
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -2425,7 +2680,8 @@ mod tests {
             for tab in [
                 TabKind::Fleet,
                 TabKind::Clusters,
-                TabKind::StabilityBuilds,
+                TabKind::Stability,
+                TabKind::Builds,
                 TabKind::Logs,
             ] {
                 app.active_tab = tab;
@@ -2444,6 +2700,66 @@ mod tests {
             terminal
                 .draw(|f| render(f, &mut app))
                 .expect("draw clusters drilled");
+
+            // Verify Stability tab: pressing Enter opens detail preview, Esc closes it
+            app.active_tab = TabKind::Stability;
+            assert!(!app.show_unstable_detail);
+            app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+            assert!(app.show_unstable_detail);
+            terminal
+                .draw(|f| render(f, &mut app))
+                .expect("draw stability with unstable detail");
+            let buf_text: String = terminal
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|c| c.symbol())
+                .collect();
+            assert!(
+                buf_text.contains("Unstable Input Preview"),
+                "expected Unstable Input Preview pane in {w}x{h} buffer"
+            );
+            assert!(
+                buf_text.contains("def foo; 1 + 2; end"),
+                "expected ASCII preview of unstable input in {w}x{h} buffer"
+            );
+            app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+            assert!(!app.show_unstable_detail);
+
+            // Verify Builds tab navigation and detail pane rendering
+            app.active_tab = TabKind::Builds;
+            app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+            terminal
+                .draw(|f| render(f, &mut app))
+                .expect("draw builds tab after nav");
+            let builds_buf: String = terminal
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|c| c.symbol())
+                .collect();
+            assert!(
+                builds_buf.contains("binary_sha256:"),
+                "expected build detail pane in {w}x{h} buffer"
+            );
+
+            // Verify 1-5 tab shortcuts and Tab/BackTab cycling
+            for (ch, expected) in [
+                ('1', TabKind::Fleet),
+                ('2', TabKind::Clusters),
+                ('3', TabKind::Stability),
+                ('4', TabKind::Builds),
+                ('5', TabKind::Logs),
+            ] {
+                app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+                assert_eq!(app.active_tab, expected);
+            }
+            app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+            assert_eq!(app.active_tab, TabKind::Fleet);
+            app.handle_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::NONE));
+            assert_eq!(app.active_tab, TabKind::Logs);
         }
 
         // Also verify waiting screen renders cleanly at 80x24
