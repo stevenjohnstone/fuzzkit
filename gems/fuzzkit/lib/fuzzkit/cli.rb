@@ -48,12 +48,12 @@ module FuzzKit
 
         Commands:
           init [harness.rb] [--container]     Scaffold a runnable harness (and optional Dockerfile.fuzz)
-          fuzz <harness.rb> [options]         Run single-target AFL++ fuzzing (container by default; --native for host)
+          fuzz <harness.rb> [options]         Run single-target LibAFL fuzzing (container by default; --native for host)
           campaign <file.rb> [subcmd] [opts]  Run a FuzzKit.campaign file (fleet, monitor, triage & HTML reports)
           run <harness.rb> <crash_file>       Replay a single input with full Ruby backtrace
           triage <harness.rb> [crashes_dir]   Deduplicate & cluster crashes (--markdown / --json)
           tmin <harness.rb> <crash_file>      Minimize a crash input with afl-tmin
-          status [out_dir]                    Summarize AFL++ fuzzer_stats
+          status [out_dir]                    Summarize LibAFL corpus.db worker_stats
           cov <harness.rb> [corpus_dir]       Collect Ruby line/branch coverage over corpus
       USAGE
     end
@@ -101,9 +101,9 @@ module FuzzKit
       }
       parser = OptionParser.new do |op|
         op.on("-i", "--in DIR", "Input seeds directory") { |v| opts[:seeds] = v }
-        op.on("-o", "--out DIR", "AFL++ output directory") { |v| opts[:out] = v }
+        op.on("-o", "--out DIR", "LibAFL output directory (corpus.db + crashes)") { |v| opts[:out] = v }
         op.on("--container", "--docker", "Run inside container (default; Apple container, docker, or podman)") { opts[:container] = true }
-        op.on("--native", "--no-container", "Run directly on the host using local AFL++") { opts[:container] = false }
+        op.on("--native", "--no-container", "Run directly on the host using local fuzzkit-libafl") { opts[:container] = false }
         op.on("--runtime NAME", "Container runtime: docker, podman, or container") { |v| opts[:runtime] = v.downcase; opts[:container] = true }
         op.on("--image IMG", "Container image (default: #{DEFAULT_IMAGE})") { |v| opts[:image] = v }
         op.on("-V", "--time SECS", Integer, "Stop after N seconds") { |v| opts[:time] = v }
@@ -140,32 +140,62 @@ module FuzzKit
         exec(*docker_cmd)
       end
 
-      seeds_dir = opts[:seeds] || ".fuzzkit/seeds"
+      seeds_dir = File.expand_path(opts[:seeds] || ".fuzzkit/seeds")
       unless Dir.exist?(seeds_dir) && !Dir.children(seeds_dir).empty?
         FileUtils.mkdir_p(seeds_dir)
         File.binwrite(File.join(seeds_dir, "seed_0"), "00000000")
       end
-      FileUtils.mkdir_p(opts[:out])
+      out_dir = File.expand_path(opts[:out])
+      FileUtils.mkdir_p(out_dir)
 
       dict_path = File.expand_path(".fuzzkit/autodict.txt")
       # Pre-run once on a seed to extract Prism autodict tokens if available
       system({ "FUZZKIT_REPLAY_FILE" => Dir.glob(File.join(seeds_dir, "*")).first.to_s, "FUZZKIT_WRITE_AUTODICT" => dict_path },
              RbConfig.ruby, harness, out: File::NULL, err: File::NULL)
 
-      afl_args = ["afl-fuzz", "-i", seeds_dir, "-o", opts[:out], "-m", "none"]
-      afl_args.push("-x", dict_path) if File.file?(dict_path) && File.size(dict_path).positive?
-      afl_args.push("-V", opts[:time].to_s) if opts[:time]
-      afl_args.push("--", RbConfig.ruby, harness)
+      libafl_bin = locate_libafl_bin
+      abort("fuzzkit-libafl not found (set FUZZKIT_LIBAFL_BIN or run inside ruby-fuzzer container)") unless libafl_bin
 
-      env = {
-        "AFL_SKIP_BIN_CHECK" => "1",
-        "AFL_PERSISTENT" => "1",
-        "AFL_SKIP_CPUFREQ" => ENV.fetch("AFL_SKIP_CPUFREQ", "1"),
-        "AFL_I_DONT_CARE_ABOUT_MISSING_CRASHES" => ENV.fetch("AFL_I_DONT_CARE_ABOUT_MISSING_CRASHES", "1")
+      pre_args = ["-t", "1000"]
+      pre_args.push("-x", dict_path) if File.file?(dict_path) && File.size(dict_path).positive?
+      plan = {
+        "fuzz_dir" => out_dir,
+        "primary_afl_dir" => out_dir,
+        "workers" => [
+          {
+            "id" => "default",
+            "kind" => "afl",
+            "fuzzer" => File.basename(harness, ".rb"),
+            "shape" => "ruby_afl",
+            "sync_group" => "afl",
+            "input_dir" => seeds_dir,
+            "output_dir" => out_dir,
+            "afl_launch" => {
+              "env_prefix" => [
+                "AFL_PERSISTENT=1",
+                "AFL_SKIP_BIN_CHECK=1",
+                "AFL_MAP_SIZE=524288"
+              ],
+              "afl_args_pre_input" => pre_args,
+              "input_dir" => seeds_dir,
+              "afl_args_post_input" => ["-p", "fast"],
+              "target_cmd" => [RbConfig.ruby, File.expand_path(harness)]
+            }
+          }
+        ]
       }
-      system(env, *afl_args)
+      plan_path = File.join(out_dir, "launch.plan.json")
+      db_path = File.join(out_dir, "corpus.db")
+      File.write(plan_path, JSON.pretty_generate(plan))
 
-      crashes = Dir.glob(File.join(opts[:out], "default", "crashes", "id:*")).sort
+      run_cmd = [libafl_bin, "run", "--plan", plan_path, "--db", db_path]
+      if opts[:time]
+        run_cmd = ["timeout", "-s", "TERM", opts[:time].to_s, *run_cmd]
+      end
+      system(*run_cmd)
+
+      crashes_dir = File.join(out_dir, "default", "crashes")
+      crashes = list_crash_files(crashes_dir)
       unless crashes.empty?
         puts "\nFound #{crashes.size} crash(es). Triage with:"
         puts "  fuzzkit triage #{harness}"
@@ -188,7 +218,7 @@ module FuzzKit
       parser.parse!(@argv)
       harness = @argv.shift || abort("Usage: fuzzkit triage <harness.rb> [crashes_dir]")
       crashes_dir = @argv.shift || ".fuzzkit/out/default/crashes"
-      files = Dir.glob(File.join(crashes_dir, "id:*")).select { |f| File.file?(f) }.sort
+      files = list_crash_files(crashes_dir)
 
       buckets = {}
       files.each do |f|
@@ -240,23 +270,91 @@ module FuzzKit
 
     def cmd_status
       out_dir = @argv.shift || ".fuzzkit/out"
-      stats_file = File.join(out_dir, "default", "fuzzer_stats")
-      abort("No fuzzer_stats found at #{stats_file}") unless File.file?(stats_file)
+      db_path = File.file?(out_dir) ? out_dir : File.join(out_dir, "corpus.db")
+      abort("No corpus.db found at #{db_path}") unless File.file?(db_path)
 
-      stats = {}
-      File.foreach(stats_file) do |ln|
-        k, v = ln.split(":", 2)
-        stats[k.strip] = v.strip if k && v
-      end
-      %w[execs_done execs_per_sec corpus_count saved_crashes saved_hangs bitmap_cvg stability].each do |k|
-        puts format("  %-16s %s", k, stats[k]) if stats[k]
+      py = <<~PY
+        import json, sqlite3, sys
+        con = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True)
+        con.row_factory = sqlite3.Row
+        rows = [dict(r) for r in con.execute("SELECT * FROM worker_stats ORDER BY worker")]
+        print(json.dumps(rows))
+      PY
+      out, err, st = Open3.capture3("python3", "-c", py, db_path)
+      abort("Failed to read #{db_path}: #{err}") unless st.success?
+
+      rows = JSON.parse(out)
+      abort("No worker_stats recorded yet in #{db_path}") if rows.empty?
+
+      rows.each do |r|
+        puts "[#{r['worker']}]" if rows.size > 1
+        map_sz = r["map_size"].to_i
+        cvg = map_sz.positive? ? format("%.2f%% (%d/%d)", (r["edges"].to_f / map_sz) * 100.0, r["edges"].to_i, map_sz) : r["edges"].to_s
+        {
+          "execs_done" => r["execs"],
+          "execs_per_sec" => format("%.1f", r["execs_per_sec"].to_f),
+          "corpus_count" => r["corpus_count"],
+          "edges" => cvg,
+          "saved_crashes" => r["crashes"],
+          "saved_hangs" => r["timeouts"],
+          "stability" => r["stability"] ? format("%.2f%%", r["stability"].to_f) : nil,
+          "rss_kb" => r["rss_kb"]
+        }.compact.each do |k, v|
+          puts format("  %-16s %s", k, v)
+        end
       end
     end
 
     def cmd_cov
-      harness = @argv.shift || abort("Usage: fuzzkit cov <harness.rb> [corpus_dir]")
-      corpus_dir = @argv.shift || ".fuzzkit/out/default/queue"
-      exec({ "FUZZKIT_COV_DIR" => corpus_dir }, RbConfig.ruby, harness)
+      harness = @argv.shift || abort("Usage: fuzzkit cov <harness.rb> [corpus_dir_or_db]")
+      target = @argv.shift
+      default_db = ".fuzzkit/out/corpus.db"
+      if target.nil? && File.file?(default_db)
+        target = default_db
+      elsif target.nil?
+        target = ".fuzzkit/out/default/queue"
+      end
+
+      if File.file?(target) && target.end_with?(".db")
+        require "tmpdir"
+        libafl_bin = locate_libafl_bin
+        abort("fuzzkit-libafl not found to export #{target}") unless libafl_bin
+
+        Dir.mktmpdir("fuzzkit-cov-") do |tmp|
+          system(libafl_bin, "export", "--db", target, "--out", tmp, out: File::NULL) ||
+            abort("Failed to export corpus from #{target}")
+          system({ "FUZZKIT_COV_DIR" => tmp }, RbConfig.ruby, harness)
+          exit($?.exitstatus || 1)
+        end
+      else
+        exec({ "FUZZKIT_COV_DIR" => target }, RbConfig.ruby, harness)
+      end
+    end
+
+    def locate_libafl_bin
+      candidates = [
+        ENV["FUZZKIT_LIBAFL_BIN"],
+        "/usr/local/bin/fuzzkit-libafl"
+      ].compact.reject(&:empty?)
+      candidates.each { |p| return p if File.executable?(p) && !File.directory?(p) }
+      ENV.fetch("PATH", "").split(File::PATH_SEPARATOR).each do |dir|
+        next if dir.empty?
+
+        p = File.join(dir, "fuzzkit-libafl")
+        return p if File.executable?(p) && !File.directory?(p)
+      end
+      nil
+    end
+
+    def list_crash_files(crashes_dir)
+      return [] unless Dir.exist?(crashes_dir)
+
+      Dir.children(crashes_dir).sort.filter_map do |name|
+        next if name.start_with?(".") || name == "README.txt" || name.end_with?(".meta")
+
+        p = File.join(crashes_dir, name)
+        p if File.file?(p)
+      end
     end
 
     def cmd_campaign
@@ -334,7 +432,7 @@ module FuzzKit
       rt = resolve_runtime(opts[:runtime])
       case subcmd
       when "attach"
-        exec(rt, "exec", "-it", cname, "tmux", "-2", "attach-session", "-t", "fuzzer")
+        exec(rt, "exec", "-it", cname, "ruby", "/opt/ruby-fuzzer/runtime/status.rb", File.join(guest_ws, "afl"))
       when "stop"
         exec(rt, "stop", cname)
       when "logs"

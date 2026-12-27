@@ -256,6 +256,55 @@ module RubyFuzzer
       true
     end
 
+    def attach_dashboard!(ctx, duration_seconds: nil)
+      cname = ctx[:container_name]
+      guest_afl = guest_path_for(ctx[:ws][:afl_dir], ctx, ws_key: "dir")
+      timed = !duration_seconds.nil? && duration_seconds > 0
+      deadline = timed ? (Time.now + duration_seconds) : nil
+
+      expired = false
+      interrupted = false
+      mutex = Mutex.new
+      cv = ConditionVariable.new
+      done = false
+      stop_handled = false
+
+      prev_int = Signal.trap("INT") { interrupted = true }
+      prev_term = Signal.trap("TERM") { interrupted = true }
+
+      monitor_thread = Thread.new do
+        loop do
+          break if done || interrupted || (deadline && Time.now >= deadline)
+
+          step = deadline ? [deadline - Time.now, 0.25].min : 0.25
+          mutex.synchronize { cv.wait(mutex, step) if !done && step > 0 }
+        end
+        expired = !done && !interrupted && !deadline.nil? && Time.now >= deadline
+        if (expired || interrupted) && !stop_handled && container_running?(cname)
+          stop_handled = true
+          stop_container!(cname, quiet: true)
+        end
+      end
+
+      begin
+        unless interrupted
+          system(*ContainerRuntime.exec_cmd(cname, ["ruby", "./runtime/status.rb", guest_afl], interactive: true, tty: true))
+        end
+      ensure
+        Signal.trap("INT", prev_int || "DEFAULT")
+        Signal.trap("TERM", prev_term || "DEFAULT")
+        mutex.synchronize do
+          done = true
+          cv.broadcast
+        end
+        monitor_thread.join
+      end
+
+      stop_container!(cname, quiet: true) if interrupted && !stop_handled && container_running?(cname)
+
+      { expired: expired, interrupted: interrupted }
+    end
+
     def run_campaign!(ctx, detach: false, dry_run: false, skip_sync: false, skip_build: false, run_post: true)
       lc = ctx[:lifecycle]
       duration = lc["duration_seconds"]
@@ -327,7 +376,7 @@ module RubyFuzzer
         timed = !duration.nil? && duration > 0
         with_watcher_lock(ctx, blocking: true) do
           if interactive_tty?
-            outcome = attach_tmux_session!(ctx, duration_seconds: timed ? duration : nil)
+            outcome = attach_dashboard!(ctx, duration_seconds: timed ? duration : nil)
             if outcome[:expired]
               puts "\nTimer expired (#{duration}s); stopped campaign '#{ctx[:plan]['name']}'."
               wait_for_container_exit(cname)
@@ -336,7 +385,7 @@ module RubyFuzzer
               puts "\nSignal received; stopped campaign '#{ctx[:plan]['name']}'."
               wait_for_container_exit(cname)
               finalize_campaign_run!(ctx, run_post: run_post, print_stats: timed || any_post_steps?(lc), expected_run_token: run_token)
-            elsif tmux_session_alive?(cname)
+            elsif container_running?(cname)
               puts "\nDetached from campaign '#{ctx[:plan]['name']}' (still running in background)."
               print_observe_commands(ctx, duration_seconds: nil)
             else
@@ -344,14 +393,10 @@ module RubyFuzzer
               finalize_campaign_run!(ctx, run_post: run_post, print_stats: timed || any_post_steps?(lc), expected_run_token: run_token)
             end
           elsif timed
-            ensure_tmux_session!(ctx)
-            puts "ready."
             print_observe_commands(ctx, duration_seconds: duration)
             wait_with_timer(ctx, duration)
             finalize_campaign_run!(ctx, run_post: run_post, print_stats: true, expected_run_token: run_token)
           else
-            ensure_tmux_session!(ctx)
-            puts "ready."
             puts "Non-interactive terminal; leaving campaign '#{ctx[:plan]['name']}' running in background."
             print_observe_commands(ctx, duration_seconds: nil)
           end

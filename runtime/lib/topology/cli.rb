@@ -192,6 +192,13 @@ module RubyFuzzer
         RubyFuzzer::Topology.build_plan!(resolved, fuzz_root: fuzz_root, build_dir: build_dir, dry_run: opts[:dry_run], jobs: opts[:jobs])
         return 0 if opts[:dry_run]
 
+        # Stage prebuilt fuzzkit-libafl from build cache into build_dir so hermetic
+        # runtime containers (which do not mount /cache) can launch it directly.
+        cached_libafl = "/cache/libafl-target/release/fuzzkit-libafl"
+        if File.executable?(cached_libafl)
+          FileUtils.cp(cached_libafl, File.join(build_dir, "fuzzkit-libafl"))
+        end
+
         prov_rb = File.join(fuzz_root, "runtime", "provenance.rb")
         if File.file?(prov_rb)
           require prov_rb

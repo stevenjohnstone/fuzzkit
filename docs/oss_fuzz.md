@@ -30,8 +30,11 @@ end
 Run a short local campaign (standalone `fuzzkit` or a hybrid `BytecodeVM` + raw-byte campaign in `campaigns/`) to accumulate a high-coverage seed corpus and Prism-extracted dictionary:
 
 ```bash
+# Export the deduplicated corpus from SQLite corpus.db
+./bin/snapshot_corpus.rb tmp/fuzz-my-gem --out /tmp/snapshot
+
 # Minimize the discovered corpus before exporting
-afl-cmin -i tmp/fuzz-my-gem/afl/main/queue -o /tmp/min-corpus -- <target>
+afl-cmin -i /tmp/snapshot/corpus -o /tmp/min-corpus -- <target>
 
 # Package the seed corpus zip expected by OSS-Fuzz
 zip -j /tmp/fuzz_my_gem_seed_corpus.zip /tmp/min-corpus/*

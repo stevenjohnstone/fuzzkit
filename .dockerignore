@@ -8,6 +8,9 @@
 !cmds/**
 !container
 !container/**
+!engine
+!engine/**
+engine/libafl/target
 !gems
 !gems/fuzzkit
 !gems/fuzzkit/**

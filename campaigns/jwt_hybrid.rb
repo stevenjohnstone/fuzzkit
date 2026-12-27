@@ -2,15 +2,16 @@
 # frozen_string_literal: true
 
 # Hybrid Bytecode-VM + Raw-Byte JWT Fuzzing Campaign (`jwt_hybrid`):
-#   Fuzzes `jwt/ruby-jwt` across two cooperating AFL++ sync groups:
-#     1. `gen` (4 workers): `jwt_gen` BytecodeVM synthesizing validly-signed
-#        (and semi-valid) HS256/RS256/ES256 JWTs + JWK/JWKS payloads using
-#        deterministic shared test keys.
-#     2. `gen-bridge` (1 bridge worker): exports generated JWT/JWK payloads into
-#        `gen-exported/` for foreign sync into the raw-byte island.
-#     3. `afl` (8 workers): raw-byte `fast` + `cmplog` + `ijon` workers mutating
-#        tokens and JWKs with strict RFC 7515 base64url + OpenSSL reference
-#        signature checks, strict claim-enforcement checks, and 50ms ReDoS budget.
+#   Fuzzes `jwt/ruby-jwt` in a single LibAFL LLMP sync group:
+#     1. `gen-*` (4 workers): LibAFL `BytecodePluginMutator` workers mutating
+#        `BytecodeMeta` in Rust, rendering validly-signed (and semi-valid)
+#        HS256/RS256/ES256 JWTs + JWK/JWKS payloads via dlopen'd
+#        `libjwt_gen.so` (`gen_render`), executing `fuzz.jwt.*` directly, and
+#        broadcasting rendered tokens + `BytecodeMeta` over LLMP.
+#     2. `jwt-*` (8 workers): raw-byte `fast` + `cmplog` + `ijon` workers
+#        ingesting LLMP-broadcast tokens and JWKs with strict RFC 7515
+#        base64url + OpenSSL reference signature checks, strict claim-enforcement
+#        checks, and 50ms ReDoS budget.
 #
 # Usage:
 #   ./campaigns/jwt_hybrid.rb validate
@@ -36,17 +37,15 @@ ruby_dir = non_empty_env.call("RUBY_DIR")
 jwt_dir = non_empty_env.call("JWT_DIR") || "tmp/gems/ruby-jwt"
 base64_dir = non_empty_env.call("BASE64_DIR") || "tmp/gems/base64"
 max_raw_input = Integer(non_empty_env.call("FUZZ_MAX_INPUT_SIZE") || "4096")
-max_gen_input = Integer(non_empty_env.call("FUZZ_MAX_GEN_INPUT_SIZE") || "256")
 
-base_env = {
+raw_env = {
   FUZZ_RUBY_LOOP: non_empty_env.call("FUZZ_RUBY_LOOP") || "1000",
   FUZZ_RUBY_CHECK_EXCEPTIONS: non_empty_env.call("FUZZ_RUBY_CHECK_EXCEPTIONS") || "1",
+  FUZZ_RUBY_MAX_INPUT_SIZE: max_raw_input.to_s,
   AFL_FAST_CAL: non_empty_env.call("AFL_FAST_CAL") || "1",
   AFL_SYNC_TIME: non_empty_env.call("AFL_SYNC_TIME") || "30",
   AFL_FRAMESHIFT_DISABLE: non_empty_env.call("AFL_FRAMESHIFT_DISABLE") || "1"
 }
-raw_env = base_env.merge(FUZZ_RUBY_MAX_INPUT_SIZE: max_raw_input.to_s)
-gen_env = base_env.merge(FUZZ_RUBY_MAX_INPUT_SIZE: max_gen_input.to_s)
 
 JWT_BASE_OPTS = {
   shape: :ruby_afl,
@@ -59,16 +58,6 @@ JWT_RAW_OPTS = JWT_BASE_OPTS.merge(
   harness: "harnesses/jwt/harness.rb",
   instrument_ruby: [
     "harnesses/jwt/test_keys.rb",
-    "#{jwt_dir}/lib"
-  ]
-).freeze
-
-JWT_GEN_OPTS = JWT_BASE_OPTS.merge(
-  harness: "harnesses/jwt_gen/harness.rb",
-  instrument_ruby: [
-    "harnesses/jwt/test_keys.rb",
-    "harnesses/jwt_gen/jwt_gen.rb",
-    "harnesses/jwt/harness.rb:jwt_raw",
     "#{jwt_dir}/lib"
   ]
 ).freeze
@@ -96,12 +85,6 @@ ruby :cruby,
              check: "lib/base64.rb",
              dir: base64_dir
 
-  corpus_generator :corpus_jwt_gen,
-                   source: :cruby,
-                   script: "harnesses/jwt_gen/gen_seeds.rb",
-                   dir: "corpus-jwt-gen",
-                   max_input_size: max_gen_input
-
   corpus_generator :corpus_jwt_raw,
                    source: :cruby,
                    script: "harnesses/jwt/gen_seeds.rb",
@@ -112,57 +95,43 @@ ruby :cruby,
   fuzzer "fuzz.jwt.cmplog",   **JWT_RAW_OPTS, vm_check: false, ijon: false, cmp: true,  sanitizers: [], afl: :cmplog
   fuzzer "fuzz.jwt.ijon",     **JWT_RAW_OPTS, vm_check: false, ijon: true,  cmp: true,  sanitizers: [], afl: :pcguard
 
-  fuzzer "fuzz.jwt_gen.fast", **JWT_GEN_OPTS, vm_check: false, ijon: false, cmp: false, sanitizers: [], afl: :pcguard
-  fuzzer "fuzz.jwt_gen.ijon", **JWT_GEN_OPTS, vm_check: false, ijon: true,  cmp: true,  sanitizers: [], afl: :pcguard
-
-  sync_group "gen", dir: "afl-gen"
   sync_group "afl", dir: "afl", primary: true
 
-  bridge :jwt_gen_bridge,
-         from: "gen",
-         generator: "harnesses/jwt_gen/jwt_gen.rb",
-         source: :cruby,
-         fuzzer: "fuzz.jwt_gen.fast",
-         seeds_dir: "tmp/fuzz-jwt-hybrid/gen-exported",
-         worker_id: :"gen-bridge",
-         max_input_size: max_raw_input,
-         prefix: "jwt"
-
-  # Bytecode-VM island (4 workers)
+  # 4 LibAFL BytecodePluginMutator workers rendering JWT/JWK via libjwt_gen.so
   [
-    { id: :"gen-main",   fuzzer: "fuzz.jwt_gen.fast", role: :main, schedule: "explore", afl_flags: [],          color: "#a855f7" },
-    { id: :"gen-fast-1", fuzzer: "fuzz.jwt_gen.fast", role: nil,   schedule: "fast",    afl_flags: [],          color: "#c084fc" },
-    { id: :"gen-ijon-1", fuzzer: "fuzz.jwt_gen.ijon", role: nil,   schedule: "explore", afl_flags: [],          color: "#e879f9" },
-    { id: :"gen-havoc1", fuzzer: "fuzz.jwt_gen.fast", role: nil,   schedule: "rare",    afl_flags: ["-L", "0"], color: "#d946ef" }
+    { id: :"gen-main",   fuzzer: "fuzz.jwt.fast", role: nil, schedule: "explore", only: "1", color: "#a855f7" },
+    { id: :"gen-fast-1", fuzzer: "fuzz.jwt.fast", role: nil, schedule: "fast",    only: "1", color: "#c084fc" },
+    { id: :"gen-ijon-1", fuzzer: "fuzz.jwt.ijon", role: nil, schedule: "explore", only: "1", color: "#e879f9" },
+    { id: :"gen-havoc1", fuzzer: "fuzz.jwt.fast", role: nil, schedule: "rare",    only: "0", color: "#d946ef" }
   ].each do |w|
-    worker w[:id], fuzzer: w[:fuzzer], sync_group: "gen", afl_role: w[:role], max_input_size: max_gen_input do
+    worker w[:id], fuzzer: w[:fuzzer], sync_group: "afl", afl_role: w[:role] do
       schedule w[:schedule]
-      seeds from: :corpus_jwt_gen, filter: :self_pass, cache_key: "#{w[:fuzzer]}_pass"
-      dict :none
-      afl_flags(*w[:afl_flags]) unless w[:afl_flags].empty?
+      seeds from: :corpus_jwt_raw, filter: :self_pass, cache_key: "#{w[:fuzzer]}_pass"
+      dict "dict/jwt.dict"
+      gen_plugin "libjwt_gen.so"
+      max_input_size max_raw_input
       mem_limit :none
-      env(**gen_env)
+      env(**raw_env, AFL_CUSTOM_MUTATOR_ONLY: w[:only])
       color w[:color]
     end
   end
 
-  # Raw-byte island (8 workers, foreign-syncing bridged JWTs from gen)
+  # 8 raw-byte JWT workers (mutating LLMP-synced JWTs + curated raw seeds)
   [
-    { id: :"jwt-main",   fuzzer: "fuzz.jwt.fast", role: :main, cmplog: "fuzz.jwt.cmplog", foreign: true,  schedule: "explore", afl_flags: [],          color: "#60a5fa" },
-    { id: :"jwt-fast-1", fuzzer: "fuzz.jwt.fast", role: nil,   cmplog: nil,               foreign: false, schedule: "fast",    afl_flags: [],          color: "#93c5fd" },
-    { id: :"jwt-fast-2", fuzzer: "fuzz.jwt.fast", role: nil,   cmplog: nil,               foreign: false, schedule: "coe",     afl_flags: [],          color: "#bfdbfe" },
-    { id: :"jwt-fast-3", fuzzer: "fuzz.jwt.fast", role: nil,   cmplog: nil,               foreign: false, schedule: "lin",     afl_flags: [],          color: "#3b82f6" },
-    { id: :"jwt-havoc1", fuzzer: "fuzz.jwt.fast", role: nil,   cmplog: nil,               foreign: false, schedule: "explore", afl_flags: ["-L", "0"], color: "#38bdf8" },
-    { id: :"jwt-ijon-1", fuzzer: "fuzz.jwt.ijon", role: nil,   cmplog: nil,               foreign: false, schedule: "explore", afl_flags: [],          color: "#f59e0b" },
-    { id: :"jwt-ijon-2", fuzzer: "fuzz.jwt.ijon", role: nil,   cmplog: nil,               foreign: false, schedule: "fast",    afl_flags: [],          color: "#fbbf24" },
-    { id: :"jwt-ijon-3", fuzzer: "fuzz.jwt.ijon", role: nil,   cmplog: nil,               foreign: false, schedule: "rare",    afl_flags: ["-L", "0"], color: "#f97316" }
+    { id: :"jwt-main",   fuzzer: "fuzz.jwt.fast", role: :main, cmplog: "fuzz.jwt.cmplog", schedule: "explore", afl_flags: [],          color: "#60a5fa" },
+    { id: :"jwt-fast-1", fuzzer: "fuzz.jwt.fast", role: nil,   cmplog: nil,               schedule: "fast",    afl_flags: [],          color: "#93c5fd" },
+    { id: :"jwt-fast-2", fuzzer: "fuzz.jwt.fast", role: nil,   cmplog: nil,               schedule: "coe",     afl_flags: [],          color: "#bfdbfe" },
+    { id: :"jwt-fast-3", fuzzer: "fuzz.jwt.fast", role: nil,   cmplog: nil,               schedule: "lin",     afl_flags: [],          color: "#3b82f6" },
+    { id: :"jwt-havoc1", fuzzer: "fuzz.jwt.fast", role: nil,   cmplog: nil,               schedule: "explore", afl_flags: ["-L", "0"], color: "#38bdf8" },
+    { id: :"jwt-ijon-1", fuzzer: "fuzz.jwt.ijon", role: nil,   cmplog: nil,               schedule: "explore", afl_flags: [],          color: "#f59e0b" },
+    { id: :"jwt-ijon-2", fuzzer: "fuzz.jwt.ijon", role: nil,   cmplog: nil,               schedule: "fast",    afl_flags: [],          color: "#fbbf24" },
+    { id: :"jwt-ijon-3", fuzzer: "fuzz.jwt.ijon", role: nil,   cmplog: nil,               schedule: "rare",    afl_flags: ["-L", "0"], color: "#f97316" }
   ].each do |w|
     worker w[:id], fuzzer: w[:fuzzer], sync_group: "afl", afl_role: w[:role] do
       cmplog w[:cmplog] if w[:cmplog]
       schedule w[:schedule]
       seeds from: :corpus_jwt_raw, filter: :self_pass, cache_key: "#{w[:fuzzer]}_pass"
       dict "dict/jwt.dict"
-      foreign_sync :jwt_gen_bridge if w[:foreign]
       afl_flags(*w[:afl_flags]) unless w[:afl_flags].empty?
       mem_limit :none
       env(**raw_env)

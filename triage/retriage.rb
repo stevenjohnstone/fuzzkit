@@ -4,6 +4,7 @@
 require "digest"
 require "fileutils"
 require "json"
+require "open3"
 require "optparse"
 require "rbconfig"
 require "set"
@@ -11,6 +12,8 @@ require "tmpdir"
 
 require_relative "triage"
 require_relative "../runtime/common"
+require_relative "../runtime/live_triage"
+require_relative "lib/crash_store"
 require_relative "lib/verify_profile"
 
 # Post-fix triage refresh: verifies existing buckets, removes cured buckets with
@@ -128,6 +131,11 @@ module FuzzRetriage
                           "tmp/fuzz/report/triage"
                         end
     {
+      workspace: ENV["FUZZ_WORKSPACE"]&.strip,
+      db: ENV["CORPUS_DB"]&.strip,
+      bin_dir: ENV["FUZZ_BIN_DIR"]&.strip,
+      fuzzer: ENV["FUZZER"]&.strip,
+      json: false,
       triage_dir: ENV.fetch("TRIAGE_DIR", ws_default_triage),
       clusters: parse_csv_env("CLUSTER"),
       clusters_file: ENV["CLUSTERS_FILE"]&.strip,
@@ -154,8 +162,13 @@ module FuzzRetriage
     end
     OptionParser.new do |opts|
       opts.banner = "Usage: retriage.rb [OPTIONS]"
+      opts.on("--workspace DIR", "Campaign workspace directory (auto-detects <workspace>/corpus.db)") { |v| options[:workspace] = v }
+      opts.on("--db PATH", "Path to SQLite corpus.db for Phase 7 crash retriage") { |v| options[:db] = v }
+      opts.on("--bin-dir DIR", "Directory containing fuzzer binaries (default: <workspace>/bin)") { |v| options[:bin_dir] = v }
+      opts.on("--fuzzer NAME", "Only retriage crashes from the given fuzzer") { |v| options[:fuzzer] = v }
+      opts.on("--json [PATH]", "Emit JSON summary to stdout or PATH") { |v| options[:json] = v.nil? ? true : v }
       opts.on("--triage-dir DIR", "Triage directory (default: tmp/fuzz/report/triage)") { |v| options[:triage_dir] = v }
-      opts.on("--cluster PATTERN", "Only retriage buckets in matching cluster(s) (repeatable)") { |v| options[:clusters] << v }
+      opts.on("--cluster PATTERN", "Only retriage buckets/crashes in matching cluster(s) (repeatable)") { |v| options[:clusters] << v }
       opts.on("--clusters-file PATH", "Path to clusters.json (default: <triage-dir>/clusters.json)") { |v| options[:clusters_file] = v }
       opts.on("--bucket PATTERN", "Only retriage buckets matching pattern (repeatable)") { |v| options[:buckets] << v }
       opts.on("--reason REASON", "Only retriage buckets in reason directory (repeatable)") { |v| options[:reasons] << v }
@@ -169,8 +182,160 @@ module FuzzRetriage
     end.parse!(normalized_argv)
     argv.replace(normalized_argv)
 
+    options[:workspace] = nil if options[:workspace]&.empty?
+    options[:db] = nil if options[:db]&.empty?
+    options[:bin_dir] = nil if options[:bin_dir]&.empty?
+    options[:fuzzer] = nil if options[:fuzzer]&.empty?
     options[:clusters_file] = nil if options[:clusters_file]&.empty?
     options
+  end
+
+  def resolve_corpus_db_workspace(options)
+    if options[:db]
+      db_path = File.expand_path(options[:db])
+      ws = options[:workspace] ? File.expand_path(options[:workspace]) : File.dirname(db_path)
+      return [ws, db_path]
+    end
+
+    if options[:workspace]
+      ws = File.expand_path(options[:workspace])
+      db_path = File.join(ws, "corpus.db")
+      return [ws, db_path] if File.file?(db_path)
+    end
+
+    if options[:triage_dir]
+      td = File.expand_path(options[:triage_dir])
+      if File.basename(td) == "triage" && File.basename(File.dirname(td)) == "report"
+        ws = File.dirname(File.dirname(td))
+        db_path = File.join(ws, "corpus.db")
+        return [ws, db_path] if File.file?(db_path)
+      end
+    end
+
+    [nil, nil]
+  end
+
+  def retriage_corpus_db!(workspace, options = {})
+    ws = File.expand_path(workspace)
+    db_path = options[:db] ? File.expand_path(options[:db]) : File.join(ws, "corpus.db")
+    abort "corpus.db not found: #{db_path}" unless File.file?(db_path)
+
+    bin_dir = RubyFuzzer::LiveTriage.resolve_bin_dir(ws, File.join(ws, "snapshot"), options[:bin_dir])
+    topo = RubyFuzzer::LiveTriage.load_topology(ws, File.join(ws, "snapshot"))
+    sig_script = File.expand_path("signature.sh", __dir__)
+    timeout_sec = (options[:timeout] || 5).to_i
+    dry_run = !!options[:dry_run]
+    fuzzer_filter = options[:fuzzer]
+    cluster_filters = Array(options[:clusters]).map(&:to_s).reject(&:empty?)
+
+    crashes = Triage::CrashStore.list_crashes(db_path, state: "triaged", fuzzer: fuzzer_filter)
+    unless cluster_filters.empty?
+      clusters_by_id = Triage::CrashStore.list_clusters(db_path).each_with_object({}) { |c, h| h[c["id"]] = c }
+      crashes = crashes.select do |cr|
+        cid = cr["cluster_id"]
+        cl = cid ? clusters_by_id[cid] : nil
+        cluster_filters.any? do |pat|
+          cid.to_s == pat || (cl && cl["signature"].to_s.include?(pat))
+        end
+      end
+    end
+
+    build_ids = {}
+    checked = 0
+    still_repro = 0
+    promoted = 0
+    skipped = 0
+    fixed_cluster_ids = Set.new
+    reopened_cluster_ids = Set.new
+
+    Dir.mktmpdir("fuzzkit-retriage-db-") do |tmpdir|
+      crashes.each do |crash|
+        fuzzer = crash["fuzzer"].to_s
+        bin_path = RubyFuzzer::LiveTriage.resolve_fuzzer_binary(fuzzer, bin_dir: bin_dir, topology: topo)
+        unless bin_path
+          warn "FuzzRetriage: binary for fuzzer '#{fuzzer}' not found in #{bin_dir}; skipping crash id=#{crash['id']}" unless options[:quiet]
+          skipped += 1
+          next
+        end
+
+        build_id = if dry_run
+                     nil
+                   else
+                     build_ids[fuzzer] ||= Triage::CrashStore.register_build_from_versions_json(
+                       db_path,
+                       bin_dir: bin_dir,
+                       fuzzer: fuzzer
+                     )
+                   end
+
+        input_path = File.join(tmpdir, "crash_#{crash['id']}_#{crash['sha256_hex'][0, 12]}")
+        Triage::CrashStore.materialize_blob(db_path, crash["sha256_hex"], input_path)
+
+        res = RubyFuzzer::LiveTriage.replay_crash(bin_path, input_path, timeout_sec: timeout_sec)
+        checked += 1
+
+        if !res[:crashed]
+          promoted += 1
+          unless dry_run
+            promo = Triage::CrashStore.promote_fixed_crash!(
+              db_path,
+              crash_id: crash["id"],
+              verified_build_id: build_id
+            )
+            fixed_cluster_ids.add(promo["cluster_id"]) if promo["cluster_fixed"] && promo["cluster_id"]
+          end
+        else
+          still_repro += 1
+          unless dry_run
+            sig_input = res[:timed_out] ? "HANG[timeout]: #{fuzzer}\n#{res[:output]}" : res[:output]
+            sig = RubyFuzzer::LiveTriage.compute_signature(sig_input, signature_script: sig_script)
+            rec = Triage::CrashStore.record_triage_result(
+              db_path,
+              crash_id: crash["id"],
+              signature: sig,
+              verified_build_id: build_id,
+              exit_signal: res[:exit_signal],
+              sample_output: res[:output]
+            )
+            reopened_cluster_ids.add(rec["cluster_id"]) if rec["reopened"] && rec["cluster_id"]
+          end
+        end
+      end
+    end
+
+    summary = {
+      "db" => db_path,
+      "workspace" => ws,
+      "dry_run" => dry_run,
+      "checked" => checked,
+      "still_repro" => still_repro,
+      "promoted_to_corpus" => promoted,
+      "skipped" => skipped,
+      "fixed_clusters" => fixed_cluster_ids.to_a.sort,
+      "reopened_clusters" => reopened_cluster_ids.to_a.sort
+    }
+
+    if options[:json]
+      json_str = JSON.pretty_generate(summary)
+      if options[:json].is_a?(String)
+        File.write(options[:json], "#{json_str}\n")
+      else
+        puts json_str
+      end
+    elsif !options[:quiet]
+      puts format(
+        "Retriage (%s%s): checked=%d, still_repro=%d, promoted_to_corpus=%d, fixed_clusters=%d%s",
+        db_path,
+        dry_run ? ", dry-run" : "",
+        checked,
+        still_repro,
+        promoted,
+        fixed_cluster_ids.size,
+        skipped > 0 ? ", skipped=#{skipped}" : ""
+      )
+    end
+
+    summary
   end
 
   def rebuild_fuzzer_binaries!(fuzz_root, quiet: false)
@@ -195,6 +360,12 @@ module FuzzRetriage
   def run(argv = ARGV)
     fuzz_root = locate_fuzz_root
     options = parse_options(argv.dup, fuzz_root)
+
+    db_ws, db_path = resolve_corpus_db_workspace(options)
+    if db_ws && db_path
+      retriage_corpus_db!(db_ws, options.merge(db: db_path))
+      return 0
+    end
 
     verify_rb = File.join(__dir__, "verify.rb")
     abort "Missing verify.rb at #{verify_rb}" unless File.file?(verify_rb)

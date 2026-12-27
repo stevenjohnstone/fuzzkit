@@ -32,6 +32,7 @@ sed -E \
   -e 's/start [0-9]+, end [0-9]+/start N, end N/g' \
   -e 's#(fuzz_bin/\.\./(cruby|mruby)-src/|\.\./(cruby|mruby)-src/|/opt/ruby/)#src/#g' \
   -e 's/ \[detail: .*\]$//' \
+  -e 's/^(INVARIANT\[[^]]+\]:[[:space:]]+expat_blame=[A-Za-z0-9_.-]+ \([^)]+\))[[:space:]]+ev#[0-9]+:.*$/\1/' \
   -e '/^[[:space:]]*#[0-9]+[[:space:]]+0x[0-9a-fA-F]+[[:space:]]+\(/s/\+0x([0-9a-fA-F]+)\)/+OFF_\1)/' \
   -e 's/0x[0-9a-fA-F]+//g' \
   -e 's/\+OFF_/+0x/g' \

@@ -24,6 +24,10 @@
  *                               semantic/runtime + type-preserving crossover).
  *   PRISM_MUTATOR_RUNTIME       Legacy alias: non-zero selects "hybrid" when
  *                               PRISM_MUTATOR_PROFILE is unset.
+ *   PRISM_MUTATOR_GADGETS       Comma-separated stdlib/core gadget packs to
+ *                               enable in runtime mutations: time, iobuffer,
+ *                               objspace, transcode, ractor, strscan, zlib,
+ *                               or "all" (default: unset/off).
  */
 
 #include "internal.h"
@@ -1104,6 +1108,33 @@ void *afl_custom_init(void *afl, unsigned int seed) {
     if (rbs_env != NULL && rbs_env[0] != '\0' && strcmp(rbs_env, "0") != 0) {
         m->rbs_mode = true;
     }
+    const char *gad_env = getenv("PRISM_MUTATOR_GADGETS");
+    if (gad_env != NULL && gad_env[0] != '\0' && strcmp(gad_env, "0") != 0 && strcmp(gad_env, "none") != 0) {
+        const char *p = gad_env;
+        while (*p != '\0') {
+            while (*p == ',' || *p == ' ' || *p == '\t') p++;
+            const char *start = p;
+            while (*p != '\0' && *p != ',' && *p != ' ' && *p != '\t') p++;
+            size_t len = (size_t) (p - start);
+            if (len == 3 && strncmp(start, "all", 3) == 0) {
+                m->gadget_mask |= PM_GADGET_ALL;
+            } else if (len == 4 && strncmp(start, "time", 4) == 0) {
+                m->gadget_mask |= PM_GADGET_TIME;
+            } else if (len == 8 && strncmp(start, "iobuffer", 8) == 0) {
+                m->gadget_mask |= PM_GADGET_IOBUFFER;
+            } else if (len == 8 && strncmp(start, "objspace", 8) == 0) {
+                m->gadget_mask |= PM_GADGET_OBJSPACE;
+            } else if (len == 9 && strncmp(start, "transcode", 9) == 0) {
+                m->gadget_mask |= PM_GADGET_TRANSCODE;
+            } else if (len == 6 && strncmp(start, "ractor", 6) == 0) {
+                m->gadget_mask |= PM_GADGET_RACTOR;
+            } else if (len == 7 && strncmp(start, "strscan", 7) == 0) {
+                m->gadget_mask |= PM_GADGET_STRSCAN;
+            } else if (len == 4 && strncmp(start, "zlib", 4) == 0) {
+                m->gadget_mask |= PM_GADGET_ZLIB;
+            }
+        }
+    }
     const char *prof_env = getenv("PRISM_MUTATOR_PROFILE");
     if (prof_env != NULL && prof_env[0] != '\0') {
         if (strcmp(prof_env, "torture") == 0) {
@@ -1666,6 +1697,46 @@ uint8_t afl_custom_queue_new_entry(
         m->last_valid = false;
     }
     return 0;
+}
+
+void pm_mut_get_last_meta(void *data, pm_meta_t *out) {
+    if (out == NULL) {
+        return;
+    }
+    memset(out, 0, sizeof(*out));
+    prism_mutator_t *m = (prism_mutator_t *) data;
+    if (m == NULL || !m->last_valid) {
+        return;
+    }
+    out->valid = 1;
+    out->has_node_type = m->last_has_node_type ? 1 : 0;
+    out->arm = (uint8_t) (m->last_arm < PM_BANDIT_ARMS ? m->last_arm : 0);
+    out->node_type = (uint16_t) m->last_node_type;
+    out->node_idx = (uint32_t) m->last_node_idx;
+}
+
+void pm_mut_set_focus(void *data, const pm_meta_t *in) {
+    prism_mutator_t *m = (prism_mutator_t *) data;
+    if (m == NULL) {
+        return;
+    }
+    m->focus_valid = false;
+    if (in != NULL && in->valid && in->has_node_type &&
+        in->node_type < PM_BANDIT_NODE_TYPES && in->node_idx < PM_MUT_MAX_NODES) {
+        m->focus_node_type = in->node_type;
+        m->focus_node_idx = in->node_idx;
+        m->focus_valid = true;
+    }
+}
+
+void pm_mut_reward(void *data, const pm_meta_t *in) {
+    prism_mutator_t *m = (prism_mutator_t *) data;
+    if (m == NULL || m->bandit_mode == PM_BANDIT_OFF || in == NULL || !in->valid) {
+        return;
+    }
+    if (in->arm < PM_BANDIT_ARMS) {
+        bandit_reward(m, in->arm, in->node_type, in->has_node_type != 0);
+    }
 }
 
 void afl_custom_deinit(void *data) {

@@ -1,18 +1,19 @@
 # Fuzz Triage Investigation Cheatsheet
 
-How to translate cryptic AFL++ / sanitizer / differential failures in a campaign workspace (`<ws>/report/triage/`, defaulting to `tmp/fuzz/report/triage/` for `campaigns/default.rb`) into plain-Ruby explanations, verify or bisect fixes, and deduplicate against upstream issues (`github.com/ruby/prism/issues` and `bugs.ruby-lang.org`) — without diving into `<ws>/build/targets/*/src/*.c`.
+How to translate cryptic `fuzzkit-libafl` / sanitizer / differential failures in a campaign workspace (`<ws>/corpus.db` and `<ws>/report/triage/`, defaulting to `tmp/fuzz/` for `campaigns/default.rb`) into plain-Ruby explanations, verify or bisect fixes, and deduplicate against upstream issues (`github.com/ruby/prism/issues` and `bugs.ruby-lang.org`) — without diving into `<ws>/build/targets/*/src/*.c`.
 
-Triage stores minimized raw inputs (`input.min`), raw crash archives (`inputs.tar.gz`), `occurrences.jsonl`, structured `meta.json`, and executable `verify.sh` wrappers (per-bucket `testcase.c` and `build.sh` reproducers are no longer synthesized). Primary inspection, verification, and bisection tools (shown via `./campaigns/default.rb`, or use your custom campaign script `./my_campaign.rb` / `make <target> CAMPAIGN=...` for isolated workspaces):
+`fuzzkit-libafl` records crashes directly in SQLite `corpus.db` (`builds`, `crashes`, and `clusters` tables, accessed via [`triage/lib/crash_store.rb`](../triage/lib/crash_store.rb)), while [`runtime/live_triage.rb`](../runtime/live_triage.rb) triages `crashes WHERE state = 'new'` directly from the database (no `.seen` marker files or `afl/*/crashes/id:*` globbing). Full report triage stores minimized raw inputs (`input.min`), raw crash archives (`inputs.tar.gz`), `occurrences.jsonl`, structured `meta.json`, and executable `verify.sh` wrappers (per-bucket `testcase.c` and `build.sh` reproducers are no longer synthesized). Primary inspection, verification, retriage, and bisection tools (shown via `./campaigns/default.rb`, or use your custom campaign script `./my_campaign.rb` / `make <target> CAMPAIGN=...` for isolated workspaces):
 - [`triage/inspect.rb`](../triage/inspect.rb) (`./campaigns/default.rb inspect -- ...` / `make inspect`)
 - [`triage/explain.rb`](../triage/explain.rb) + [`harnesses/prism/explain.c`](../harnesses/prism/explain.c) (`./campaigns/default.rb explain -- ...` / `make explain`)
 - [`triage/match.rb`](../triage/match.rb) (`./campaigns/default.rb match -- ...` / `make match`)
 - [`triage/verify.rb`](../triage/verify.rb) (`./campaigns/default.rb verify -- ...` / `make verify`)
+- [`triage/retriage.rb`](../triage/retriage.rb) (`./campaigns/default.rb retriage` — DB-backed retriage: replays open `crashes`/`clusters` against rebuilt binaries, promotes fixed inputs back into `entries` via zero-copy corpus promotion, marks `clusters.status = 'fixed'` with `fixed_build_id`, and detects regressions)
 - [`triage/bisect.rb`](../triage/bisect.rb) (`./campaigns/default.rb bisect -- ...` / `make bisect`)
 - [`bin/paren.rb`](../bin/paren.rb) (`./bin/paren.rb --docker -e '...'` — side-by-side `parse.y` vs. `prism` fully-parenthesized expression renderer for precedence, block-ownership, and one-sided `SyntaxError` diffs)
 
 Examples A–F below are verbatim transcripts captured from an earlier `tmp/fuzz/triage/` crop (`46` clusters in the refreshed Step 0 `inspect` snapshot after digest backfill, where `cluster-12/24/26` correspond to `cluster-13/25/27` in Examples E–F).
 
-> **Note — "Crash" in AFL++ does not always mean a bug:** Harnesses call `abort()` (`SIGABRT`) to signal invariant and differential mismatches (`INVARIANT[...]`), not just segfaults or sanitizer faults. Before filing anything upstream:
+> **Note — "Crash" in fuzzing does not always mean a bug:** Harnesses call `abort()` (`SIGABRT`) to signal invariant and differential mismatches (`INVARIANT[...]`), not just segfaults or sanitizer faults. Before filing anything upstream:
 > - Run `inspect -- --hide-known` to skip issues already cataloged in [`triage/known_issues.yml`](../triage/known_issues.yml) (clusters tagged `known:<id>` with upstream links).
 > - Treat `diff_parse_y` clusters tagged **`quirk`** (`iseq=match`) with caution—both parsers compiled to identical CRuby bytecode, so the difference is usually `parse.y` AST constant-folding rather than a Prism bug.
 > - For `diff_parse_y` `syntax_mismatch`, verify *which* parser is right—CRuby's legacy `parse.y` has known gaps (e.g., dead-branch `break`/`retry` or 64-bit `cond_stack` limits) where Prism is intentionally stricter or more accurate.
@@ -448,6 +449,10 @@ PRISM_DIR=/path/to/fixed-prism ./campaigns/default.rb verify -- --cluster cluste
 
 # Re-run a single bucket's verifier inside the container (e.g. for an isolated bucket profile):
 ./campaigns/default.rb shell -- -c ./tmp/fuzz/report/triage/ABRT/76f90594e445df61/verify.sh
+
+# Re-triage open crashes/clusters in SQLite corpus.db against rebuilt binaries
+# (promotes fixed inputs back into `entries`, marks `clusters.status = 'fixed'` with `fixed_build_id`, and detects regressions):
+./campaigns/default.rb retriage
 
 # Bisect when a bug was introduced (--good / --bad) or fixed (--broken / --fixed):
 ./campaigns/default.rb bisect -- --good <sha> --bad HEAD --cluster cluster-01

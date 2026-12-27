@@ -44,6 +44,28 @@ module RunLogger
   end
 
   def parse_fuzzer_stats(ws)
+    corpus_db = File.join(ws, "corpus.db")
+    if File.file?(corpus_db)
+      require_relative "../report/lib/stats_ingest"
+      data = RubyFuzzerReport::StatsProvider::LibAflProvider.load(ws)
+      stabs = data[:fuzzers].filter_map { |f| f[:stability].to_s =~ /([\d.]+)%/ ? Regexp.last_match(1).to_f : nil }
+      dur = data[:fleet_max_runtime].to_i
+      execs = data[:fleet_execs].to_i
+      rate = dur > 0 ? (execs.to_f / dur).round(1) : data[:fleet_speed].to_f.round(1)
+      return {
+        "engine" => "libafl",
+        "workers" => data[:fuzzers].size,
+        "duration_s" => dur,
+        "execs" => execs,
+        "execs_per_sec" => rate,
+        "max_corpus" => data[:fleet_max_corpus].to_i,
+        "unique_blobs" => data.dig(:libafl_meta, :unique_blobs).to_i,
+        "min_stability" => stabs.min,
+        "crashes" => data[:fleet_crashes].to_i,
+        "hangs" => data[:fleet_hangs].to_i
+      }
+    end
+
     stat_files = Dir.glob(File.join(ws, "afl*", "*", "fuzzer_stats")).sort
     return nil if stat_files.empty?
 

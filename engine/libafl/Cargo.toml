@@ -1,0 +1,37 @@
+[package]
+name = "fuzzkit-libafl"
+version = "0.1.0"
+edition = "2021"
+description = "Bespoke LibAFL forkserver engine for fuzzkit with SQLite WAL corpus, LLMP sync, and libprismmutator FFI"
+
+[dependencies]
+clap = { version = "4.5", features = ["derive"] }
+libafl = { version = "0.15", default-features = false, features = [
+    "std",
+    "derive",
+    "fork",
+    "llmp_compression",
+    "llmp_broker_timeouts",
+    "rand_trait",
+    "regex",
+] }
+libafl_bolts = { version = "0.15", default-features = false, features = [
+    "std",
+    "derive",
+    "llmp_bind_public",
+    "llmp_small_maps",
+    "rand_trait",
+    "serdeany_autoreg",
+] }
+libloading = "0.8"
+libc = "0.2"
+nix = { version = "0.30", features = ["signal", "process", "resource"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+opt-level = 3

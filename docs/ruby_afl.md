@@ -1,9 +1,9 @@
 # Fuzzing Ruby Libraries & C Extensions with `:ruby_afl`
 
-`ruby-fuzzer` provides two ways to fuzz Ruby libraries and C extensions with Prism AST instrumentation and AFL++:
+`ruby-fuzzer` provides two ways to fuzz Ruby libraries and C extensions with Prism AST instrumentation, AFL++ LLVM compiler instrumentation, and `fuzzkit-libafl`:
 
 - **Standalone `fuzzkit` gem ([`gems/fuzzkit/README.md`](../gems/fuzzkit/README.md))**: Runs on **stock Ruby** with zero custom CRuby build, load-time Prism AST rewriting, `FuzzKit.source` (local/gem/GitHub), `DataProvider`/`BytecodeVM`, and unified C-extension coverage via `clang -fsanitize-coverage=trace-pc-guard`.
-- **Embedded `:ruby_afl` campaign shape (this document)**: Builds an embedded-CRuby AFL++ persistent binary inside the campaign container fleet with full **ASan/UBSan**, `VM_CHECK_MODE`, RedQueen/CmpLog, IJON, dynamically linked gem `.so` extensions, and modular C reference oracles (`oracles/{expat,llhttp,uriparser}`).
+- **Embedded `:ruby_afl` campaign shape (this document)**: Builds an embedded-CRuby AFL++-instrumented persistent binary executed by `fuzzkit-libafl` inside the campaign container fleet with full **ASan/UBSan**, `VM_CHECK_MODE`, RedQueen/CmpLog, IJON, dynamically linked gem `.so` extensions, and modular C reference oracles (`oracles/{expat,llhttp,uriparser}`).
 
 ---
 
@@ -106,7 +106,7 @@ The `--instrument-ruby` / `instrument_ruby:` entry format is `SRC[:SUBDIR[:GLOB1
 - `SUBDIR`: destination subdirectory inside `instrumented_lib/`.
 - `GLOB1,GLOB2`: optional comma-separated globs to instrument selectively while copying sibling files untouched so `require_relative` keeps working.
 
-Campaigns can also declare remote gem checkouts with `gem_source :ox, repo: ..., ref: ..., check: "ext/ox"` and connect a bytecode-generator island to a raw-byte island with `bridge` (see [`docs/xml_differential_fuzzing.md`](xml_differential_fuzzing.md) and [`campaigns/xml_hybrid.rb`](../campaigns/xml_hybrid.rb)).
+Campaigns can also declare remote gem checkouts with `gem_source :ox, repo: ..., ref: ..., check: "ext/ox"` and attach in-process C `gen_render` plugins (`gen_plugin "libxmlgen.so"`) so generator workers render structured inputs natively and broadcast them over LLMP to raw-byte workers (see [`docs/xml_differential_fuzzing.md`](xml_differential_fuzzing.md) and [`campaigns/xml_hybrid.rb`](../campaigns/xml_hybrid.rb)).
 
 ---
 

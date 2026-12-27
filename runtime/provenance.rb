@@ -32,7 +32,7 @@ module FuzzProvenance
     fuzz.ppc.repro
   ].freeze
 
-  AUX_FILES = %w[fuzz.ids fuzz.diff.ids fuzz.compile.ids fuzz.pipeline.ids fuzz.prism_diff.ids mutator_oracle64.so libprismmutator.so fuzz.explain fuzz.explain.b].freeze
+  AUX_FILES = %w[fuzz.ids fuzz.diff.ids fuzz.compile.ids fuzz.pipeline.ids fuzz.prism_diff.ids mutator_oracle64.so libprismmutator.so libxmlgen.so fuzzkit-libafl fuzz.explain fuzz.explain.b].freeze
   REPRO_DIR_ENTRIES = %w[fuzz-ruby-ext prism_lib].freeze
   SNAPSHOT_PATHS = %w[
     bin
@@ -465,16 +465,28 @@ module FuzzProvenance
 
   def topology_artifact_lists(dir)
     topo = topology_for_dir(dir)
+    dyn_so = if dir && File.directory?(dir)
+               Dir.glob(File.join(dir, "lib*.so")).map { |p| File.basename(p) }.sort
+             else
+               []
+             end
+    worker_plugins = if topo && topo["workers"]
+                       wlist = topo["workers"].is_a?(Hash) ? topo["workers"].values : Array(topo["workers"])
+                       wlist.filter_map { |w| File.basename(w["gen_plugin"].to_s) if w.is_a?(Hash) && w["gen_plugin"] && !w["gen_plugin"].to_s.empty? }
+                     else
+                       []
+                     end
+    extra_aux = (dyn_so + worker_plugins).uniq
     if topo && topo["snapshot"].is_a?(Hash)
       bins = Array(topo.dig("snapshot", "binaries")).map { |b| File.basename(b.to_s) }.reject(&:empty?)
       aux = Array(topo.dig("snapshot", "aux_files")).map { |b| File.basename(b.to_s) }.reject(&:empty?)
-      [bins.empty? ? BINARIES : bins.uniq, (AUX_FILES + aux).uniq]
+      [bins.empty? ? BINARIES : bins.uniq, (AUX_FILES + aux + extra_aux).uniq]
     elsif topo && topo["fuzzers"].is_a?(Hash)
       bins = topo["fuzzers"].values.filter_map { |f| File.basename(f["binary"].to_s) if f.is_a?(Hash) && f["binary"] }
       aux = topo["fuzzers"].values.filter_map { |f| File.basename(f["ids_file"].to_s) if f.is_a?(Hash) && f["ids_file"] }
-      [(BINARIES + bins).uniq, (AUX_FILES + aux).uniq]
+      [(BINARIES + bins).uniq, (AUX_FILES + aux + extra_aux).uniq]
     else
-      [BINARIES, AUX_FILES]
+      [BINARIES, (AUX_FILES + extra_aux).uniq]
     end
   end
 

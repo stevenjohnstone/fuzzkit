@@ -23,7 +23,7 @@ Instability hurts a fuzzing fleet in four compounding ways:
 
 To attribute a stability drop to exact C functions instead of guessing from Ruby snippets:
 
-1. Copy the worker's `queue/.state/variable/*` entries into a temporary directory.
+1. Use [`bin/stability_check.rb`](../bin/stability_check.rb) (which reads corpus entries directly from SQLite `corpus.db` and replays them inside a single `afl-showmap -i` forkserver), or export inputs via [`bin/snapshot_corpus.rb`](../bin/snapshot_corpus.rb).
 2. Run `afl-showmap -q -i /tmp/in -o /tmp/m1` and `-o /tmp/m2` twice against the matching LTO binary (`fuzz.cruby.fast` or `fuzz.cruby.vmcheck`) with the worker's `FUZZ_CRUBY_ENGINE` / `FUZZ_CRUBY_MAX_OPS` / `FUZZ_CRUBY_TIMEOUT_MS`.
 3. Diff the per-file edge maps and join differing edge IDs against `<binary>.edge_ids.txt` (any IDs absent from the C LTO map on `vmcheck` come from Rust `sancov-module` instrumentation in `libyjit.a` / `libzjit.a`).
 
@@ -102,7 +102,7 @@ With the above mitigations in place, interpreter workers typically hold `98.4%�
 
 ## Diagnosing Stability Drops
 
-Use [`bin/stability_check.rb`](../bin/stability_check.rb) to replay queue inputs multiple times inside a **single** `afl-showmap -i` forkserver (matching real `afl-fuzz` calibration with identical parent ASLR and worker `env`), and map noisy edge IDs back to C/Rust functions via LTO's `<fuzzer>.edge_ids.txt`:
+Use [`bin/stability_check.rb`](../bin/stability_check.rb) to read corpus entries from SQLite `corpus.db`, replay them multiple times inside a **single** `afl-showmap -i` forkserver (matching real calibration with identical parent ASLR and worker `env`), and map noisy edge IDs back to C/Rust functions via LTO's `<fuzzer>.edge_ids.txt`:
 
 ```sh
 # Inspect queue entries added during the steepest drops in live_metrics.jsonl
@@ -141,14 +141,13 @@ Ruby VMs (CRuby, ZRuby, etc.) deliberately detect PID changes after `fork()` and
 - **What goes wrong:** Seeding the VM's PRNG once during harness initialization *before* `__AFL_INIT()` (e.g. `srand(1)` in `*_fuzz_init()`) silently stops working in forked children — every `rand` call in the corpus re-seeds per child, tripping AFL++ calibration instability (`stability_check.rb` flags inputs containing `rand` as noisy even when `getrandom()` is stubbed).
 - **Mitigation:** Always run deterministic PRNG seeding **after** `__AFL_INIT()` in the forked child (e.g. `zruby_fuzz_after_fork()` in [`harnesses/zruby/zruby_fuzz.zig`](../harnesses/zruby/zruby_fuzz.zig), or per-child init in CRuby's `cruby_exec.c`), not in the pre-fork parent.
 
-### Stability Drops -> Queue Bloat -> ext4 Inode Exhaustion
+### Stability Drops -> Corpus Bloat (and Why SQLite `corpus.db` Helps)
 
-Stability is not just a signal-quality metric — on multi-worker, long-running hermetic campaigns, stability drops directly cause **queue bloat** and **ext4 inode exhaustion** long before disk bytes run out.
+Stability is not just a signal-quality metric — on multi-worker, long-running campaigns, stability drops directly cause **corpus bloat** because flaky edges trick the fuzzer into saving noisy duplicates as "new" coverage. Under the legacy per-worker `afl-fuzz` `queue/` layout, syncing amplified that bloat across every worker (`20 workers × 118k queue files = 2.36M+ files`), exhausting ext4 inodes (`3.54M / 4.20M` inodes in 15h on a 64 GiB volume) long before disk space ran out.
 
-- **What goes wrong:** When a harness has flaky coverage (for example, a tight wall-clock `ITIMER_REAL` under 20-worker CPU saturation preempting slow AFL++ calibration runs mid-execution and exiting `0` with a half-filled bitmap), AFL++ permanently marks thousands of edges in `var_byte_count` and keeps saving noisy-edge duplicates as "new" queue entries. Syncing amplifies that bloat across every worker (`20 workers × 118k queue files = 2.36M+ files`, plus `.state/` metadata and build trees).
-- **Observed failure mode:** On a default 64 GiB ext4 hermetic volume (~4.20M inodes), a 20-worker differential run with `ITIMER_REAL`-induced instability burned **3.54M / 4.20M inodes (85%) in 15 hours** while using only **24 GiB / 63 GiB (38%)** of disk space — heading straight for `ENOSPC` well before 48h and endangering post-run triage.
-- **How to diagnose:** Run [`bin/stability_check.rb`](../bin/stability_check.rb) (`./bin/stability_check.rb <workspace> --worker <id> --auto-drops 3`) to distinguish genuine per-input non-determinism from CPU-contention preemption, and check `df -i /ruby-fuzzer` alongside `df -h`.
-- **Mitigation:** Keep stability near ~99.9% by bounding execution with deterministic CPU-time (`ITIMER_VIRTUAL` / op-budget) while giving wall-clock `ITIMER_REAL` generous headroom (`timeout_ms * 4 + 1000` in [`harnesses/cruby/cruby_exec.c`](../harnesses/cruby/cruby_exec.c)) so scheduler preemption never truncates a coverage bitmap and exits `0`.
+- **Engine-level mitigation:** `fuzzkit-libafl` eliminates inode exhaustion via a single SHA-256 deduplicated SQLite WAL `corpus.db` (see [`docs/performance.md`](performance.md)) and monotonic `FastCalibrationStage` on local finds only.
+- **How to diagnose:** Run [`bin/stability_check.rb`](../bin/stability_check.rb) (`./bin/stability_check.rb <workspace> --worker <id> --auto-drops 3`) to distinguish genuine per-input non-determinism from CPU-contention preemption.
+- **Harness-level mitigation:** Keep stability near ~99.9% by bounding execution with deterministic CPU-time (`ITIMER_VIRTUAL` / op-budget) while giving wall-clock `ITIMER_REAL` generous headroom (`timeout_ms * 4 + 1000` in [`harnesses/cruby/cruby_exec.c`](../harnesses/cruby/cruby_exec.c)) so scheduler preemption never truncates a coverage bitmap and exits `0`.
 
 ### Caution with AFL++ Self-Calibrating Timeouts (`-t <ms>+`)
 
@@ -158,4 +157,11 @@ AFL++'s `+` suffix on `-t` (e.g. `-t 1000+`) treats the value as an upper bound 
 - **Rule of thumb:**
   - Keep `-t 250+` only for fast, bounded parser/compiler shapes (`prism_*`, `cruby_compile`, `cruby_pipeline_diff`).
   - Use a **fixed** timeout without `+` (`"1000"` for `cruby_exec` and `mruby_exec`, `"500"` for `ruby_afl` in [`runtime/lib/topology/constants.rb`](../runtime/lib/topology/constants.rb)) for VM execution harnesses whose latency is bimodal or sensitive to GC/JIT/host load.
-  - When investigating a single-worker stability drop, compare `exec_timeout` across `afl/*/fuzzer_stats` — a worker with a much lower `exec_timeout` than its peers is a telltale sign of `-t <ms>+` over-tightening.
+  - When investigating a single-worker stability drop, compare `exec_timeout` across `worker_stats` in `corpus.db` (or the live monitor) — a worker with a much lower timeout than its peers is a telltale sign of over-tightening.
+
+### Never Hide Timeouts Behind Exit `0` (Disable Internal `ITIMER` Under AFL++)
+
+Arming a harness-internal `ITIMER_VIRTUAL` / `ITIMER_REAL` timer (e.g. `FUZZ_CRUBY_TIMEOUT_MS=500`) that aborts execution and exits **`0`** actively fights AFL++:
+
+- **What goes wrong:** Pure-Ruby infinite loops already terminate deterministically at `FUZZ_CRUBY_MAX_OPS=15000`, producing the exact same coverage bitmap every run. `ITIMER_VIRTUAL` only fires on C-heavy loops (e.g. `while true; Regexp.new(... * 200); end`) that burn lots of C CPU per Ruby VM op. When `ITIMER_VIRTUAL` cuts off such an input mid-flight and exits `0`, the fuzzer thinks the run succeeded normally, saves it to the corpus, calibrates it, sees ~1,300+ differing edges between runs, and permanently pollutes stability.
+- **Correct pattern:** Set `FUZZ_CRUBY_TIMEOUT_MS=0` in AFL++ campaigns (with `prctl(PR_SET_PDEATHSIG, SIGKILL)` in forked diff children so grandchildren can never outlive a killed parent) and do **not** set Ruby's wall-clock `Regexp.timeout` (even a 50 ms `Regexp.timeout` fires nondeterministically on backtracking inputs like `/\X{100000,}/`, causing 6,000+ differing edges in a single input and `Regexp::TimeoutError` differential false positives). Let AFL++'s fixed `-t 1000` + `AFL_IGNORE_TIMEOUTS=1` handle C-level hangs and backtracking — AFL++ classifies those runs as `FAULT_TMOUT` and discards them completely (equivalent to libFuzzer's `return -1`).

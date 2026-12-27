@@ -20,7 +20,7 @@ FuzzKit.fuzz do |data|
 end
 ```
 
-All four obstacles run on **stock Ruby** (no custom CRuby build) and AFL++ solves every single one in seconds at **~64,000 exec/s**:
+All four obstacles run on **stock Ruby** (no custom CRuby build) and `fuzzkit-libafl` solves every single one in seconds at **~64,000 exec/s**:
 
 | Obstacle | Challenge | Mechanism | Time to Solve |
 | :--- | :--- | :--- | :--- |
@@ -90,8 +90,8 @@ if b.getbyte(0) == 0x46     # 'F'
         raise SolvedError, "solved:ruby_edge_ladder"
 ```
 
-- **Without coverage guidance**, AFL++ has no way to know `"Fxxxxxxx"` is closer to the bug than `"xxxxxxxx"`. Guessing all 8 bytes at once takes **2⁶⁴** (~1.8 × 10¹⁹) combinations.
-- **With coverage guidance**, `"Fxxxxxxx"` increments edge `2` in AFL++'s shared-memory bitmap. AFL++ marks it *interesting*, adds it to the queue, and mutates *from* it until it finds `"FUxxxxxx"`, then `"FUZxxxxx"`, and so on. Each byte costs ~2⁸ (256) tries independently: **8 × 256 = 2,048** expected guesses instead of 2⁶⁴ (solved in **1.57s**).
+- **Without coverage guidance**, `fuzzkit-libafl` has no way to know `"Fxxxxxxx"` is closer to the bug than `"xxxxxxxx"`. Guessing all 8 bytes at once takes **2⁶⁴** (~1.8 × 10¹⁹) combinations.
+- **With coverage guidance**, `"Fxxxxxxx"` increments edge `2` in the shared-memory coverage bitmap (`__AFL_SHM_ID`). `fuzzkit-libafl` marks it *interesting*, adds it to `corpus.db`, and mutates *from* it until it finds `"FUxxxxxx"`, then `"FUZxxxxx"`, and so on. Each byte costs ~2⁸ (256) tries independently: **8 × 256 = 2,048** expected guesses instead of 2⁶⁴ (solved in **1.57s**).
 
 ### Obstacle 1 — Opaque Magic String (Autodict + CmpLog / RedQueen)
 
@@ -104,21 +104,21 @@ end
 Here there are **no intermediate branches**—`"R3DQU33X"` hits the exact same edges as `"xxxxxxxx"`, so edge coverage alone hits the 2⁶⁴ wall again.
 
 `ruby-fuzzer` breaks through with two mechanisms:
-1. **Prism autodict**: extracts `"R3DQU33N"` straight from the AST into an AFL++ dictionary (`tok_0="R3DQU33N"`), so AFL++'s dictionary mutator splices it in directly.
-2. **CmpLog / RedQueen** ([Aschermann et al., NDSS 2019](https://www.ndss-symposium.org/ndss-paper/redqueen-fuzzing-with-input-to-state-correspondence/)): even when a constant isn't a literal in the AST (e.g., computed at runtime, inside a C extension, or an integer comparison like `magic == 0xdeadbeef`), CmpLog records `(lhs, rhs)` into `__AFL_CMPLOG_SHM_ID`. AFL++ notices that `lhs` came from input bytes `1..8`, swaps them for `rhs`, and passes the check immediately (**0.45s**).
+1. **Prism autodict**: extracts `"R3DQU33N"` straight from the AST into an AFL++-format dictionary (`tok_0="R3DQU33N"`), so `fuzzkit-libafl`'s dictionary mutator splices it in directly.
+2. **CmpLog / RedQueen** ([Aschermann et al., NDSS 2019](https://www.ndss-symposium.org/ndss-paper/redqueen-fuzzing-with-input-to-state-correspondence/)): even when a constant isn't a literal in the AST (e.g., computed at runtime, inside a C extension, or an integer comparison like `magic == 0xdeadbeef`), CmpLog records `(lhs, rhs)` into `__AFL_CMPLOG_SHM_ID`. `fuzzkit-libafl`'s `CmpLogStage` notices that `lhs` came from input bytes `1..8`, swaps them for `rhs` (`I2SRandReplace`), and passes the check immediately (**0.45s**).
 
 ### Obstacle 2 — 11×7 ASCII Maze (IJON State Guidance)
 
 `solve_ijon_maze` walks `(x, y)` through an 11×7 ASCII grid using a single `steps.times` loop and a 4-way `case` statement. Every single step executes the **exact same edges**, so walking 20 cells deeper looks identical to hitting a wall on step 1.
 
-One line exposes the virtual state to AFL++ ([Aschermann et al., IEEE S&P 2020](https://ieeexplore.ieee.org/document/9152719)):
+One line exposes the virtual state to `fuzzkit-libafl` ([Aschermann et al., IEEE S&P 2020](https://ieeexplore.ieee.org/document/9152719)):
 
 ```ruby
 FuzzKit.ijon_set(1000, y * MAZE_W + x)
 # (or zero-overhead comment form: # afl:ijon_set(y * MAZE_W + x))
 ```
 
-Whenever a mutated input reaches a new `(x, y)` cell, `ijon_set` hashes `(1000, cell_id)` into the AFL++ coverage map. AFL++ saves that input and explores outward from every newly reached cell until it hits `'G'` (**1.72s**). You can also use `ijon_max` (reward growing metrics like nesting depth), `ijon_min` (reward shrinking metrics like remaining bytes), and `ijon_str` (FNV-1a hash of a string token).
+Whenever a mutated input reaches a new `(x, y)` cell, `ijon_set` hashes `(1000, cell_id)` into the shared coverage map. `fuzzkit-libafl` saves that input and explores outward from every newly reached cell until it hits `'G'` (**1.72s**). You can also use `ijon_max` (reward growing metrics like nesting depth), `ijon_min` (reward shrinking metrics like remaining bytes), and `ijon_str` (FNV-1a hash of a string token).
 
 ### Obstacle 3 — C-Extension Ladder (Unified Ruby + C Coverage)
 
@@ -142,9 +142,9 @@ if (p[0] == 'C') {
 }
 ```
 
-#### How Ruby and C Share One AFL++ Bitmap
+#### How Ruby and C Share One Coverage Bitmap
 
-When `fuzzkit.so` loads (with `RTLD_GLOBAL`), it attaches to AFL++'s shared-memory coverage map (`g_area_ptr`, via `__AFL_SHM_ID`) and exports the standard LLVM SanitizerCoverage and CmpLog symbols directly—so C extensions don't even need to link `afl-compiler-rt.o`:
+When `fuzzkit.so` loads (with `RTLD_GLOBAL`), it attaches to `fuzzkit-libafl`'s shared-memory coverage map (`g_area_ptr`, via `__AFL_SHM_ID`) and exports the standard LLVM SanitizerCoverage and CmpLog symbols directly—so C extensions don't even need to link `afl-compiler-rt.o`:
 
 ```text
   Ruby code (Prism AST)                      C extension (clang -fsanitize-coverage=trace-pc-guard)
@@ -155,11 +155,11 @@ When `fuzzkit.so` loads (with `RTLD_GLOBAL`), it attaches to AFL++'s shared-memo
   idx = (g_edge_base + id) % g_map_size      idx = *guard % g_map_size
          │                                                   │
          └───────────────► g_area_ptr[idx]++ ◄───────────────┘
-                         (single AFL++ SHM bitmap)
+                        (single __AFL_SHM_ID bitmap)
 ```
 
 - **No collisions**: `__sanitizer_cov_trace_pc_guard_init` assigns sequential guard IDs to the C extension starting at `1`, while `g_edge_base` offsets Ruby edge IDs into a separate region of `g_area_ptr`.
-- **Single forkserver & queue**: AFL++ sees a unified coverage bitmap spanning *both* the Ruby wrapper and the C parser. A mutation that unlocks a new branch in Ruby *or* a new `if` in C is kept and evolved together (**2.34s** at **63,987 exec/s**).
+- **Single forkserver & corpus**: `fuzzkit-libafl` sees a unified coverage bitmap spanning *both* the Ruby wrapper and the C parser. A mutation that unlocks a new branch in Ruby *or* a new `if` in C is kept and evolved together (**2.34s** at **63,987 exec/s**).
 - **Same for CmpLog**: `fuzzkit.so` exports `__cmplog_ins_hook{1,2,4,8}` and `__cmplog_rtn_hook{_n,_str,_strn}` into `__AFL_CMPLOG_SHM_ID`, so C extensions compiled with `-fsanitize-coverage=trace-cmp` feed RedQueen too.
 
 ---
@@ -172,7 +172,7 @@ cd gems/fuzzkit/examples/obstacle_course
 # Containerized by default (runs Ruby obstacles 0-2; build ext/obstacle_ext inside the container to include obstacle 3)
 fuzzkit fuzz harness.rb -i seeds -o out
 
-# Or native on the host with all 4 obstacles (requires Clang + AFL++ on PATH)
+# Or native on the host with all 4 obstacles (requires Clang + fuzzkit-libafl on PATH)
 (cd ext/obstacle_ext && CC=clang ruby extconf.rb && make)
 RUBYLIB=ext/obstacle_ext fuzzkit fuzz harness.rb -i seeds -o out --native
 ```

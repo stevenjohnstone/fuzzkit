@@ -632,9 +632,9 @@ module RubyFuzzerReport
                   <div class="kpi-sub">#{Helpers.format_compact(fleet[:fleet_execs])} total execs</div>
                 </div>
                 <div class="kpi-card">
-                  <div class="kpi-label">#{main_fuzzer[:name] == "main" ? "Main Coverage" : "Hub Coverage (#{CGI.escapeHTML(main_fuzzer[:name])})"}</div>
-                  <div class="kpi-value">#{format("%.2f%%", main_fuzzer[:bitmap_cvg])}</div>
-                  <div class="kpi-sub">#{Helpers.format_int(main_fuzzer[:edges_found])} / #{Helpers.format_int(main_fuzzer[:total_edges])} edges</div>
+                  <div class="kpi-label">#{main_fuzzer.nil? || main_fuzzer[:name] == "main" ? "Main Coverage" : "Hub Coverage (#{CGI.escapeHTML(main_fuzzer[:name])})"}</div>
+                  <div class="kpi-value">#{format("%.2f%%", main_fuzzer ? main_fuzzer[:bitmap_cvg].to_f : 0.0)}</div>
+                  <div class="kpi-sub">#{Helpers.format_int(main_fuzzer ? main_fuzzer[:edges_found] : 0)} / #{Helpers.format_int(main_fuzzer ? main_fuzzer[:total_edges] : 0)} edges</div>
                 </div>
                 <div class="kpi-card">
                   <div class="kpi-label">Max Queue Size</div>

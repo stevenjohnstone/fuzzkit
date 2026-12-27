@@ -2,19 +2,16 @@
 # frozen_string_literal: true
 
 # Hybrid Structure-Aware + Raw-Byte Psych YAML Campaign (`psych_hybrid`):
-#   Runs two cooperating AFL++ sync groups in the same container against
-#   `ruby/psych` (`libyaml` + `libfyaml` C backends):
-#     1. `gen` (4 workers): `psych_gen` bytecode-VM workers synthesizing
-#        structurally rich YAML 1.1/1.2 documents (multi-doc streams, `%TAG`,
-#        balanced `&aN`/`*aN` anchors & merges, complex `?` keys, block scalars,
-#        and Psych Ruby tags) with FrameShift enabled.
-#     2. `gen-bridge` (1 bridge worker): continuously runs
-#        `runtime/bytecode_bridge.rb` to materialize & deduplicate newly
-#        discovered YAML documents into `gen-exported/`.
-#     3. `afl` (12 workers): raw-byte `libyaml` (6) + `libfyaml` (6) workers
-#        whose main worker continuously ingests exported YAML documents via
-#        AFL++ `-F` foreign sync and mutates them at the raw byte level under
-#        ASan/UBSan/IJON/CmpLog with `AFL_FRAMESHIFT_DISABLE=1`.
+#   Runs a single LibAFL LLMP sync group against `ruby/psych` (`libyaml` +
+#   `libfyaml` C backends):
+#     1. `gen-*` (4 workers): LibAFL `BytecodePluginMutator` workers mutating
+#        `BytecodeMeta` in Rust, rendering structurally rich YAML 1.1/1.2
+#        documents via dlopen'd `libyaml_gen.so` (`gen_render`), executing
+#        `fuzz.psych.*` directly, and broadcasting rendered YAML +
+#        `BytecodeMeta` over LLMP.
+#     2. `libyaml-*` (6) + `libfyaml-*` (6): raw-byte workers ingesting
+#        LLMP-broadcast YAML documents and mutating them at the raw byte level
+#        under ASan/UBSan/IJON/CmpLog.
 #
 # Usage:
 #   ./campaigns/psych_hybrid.rb validate
@@ -36,19 +33,7 @@ end
 
 ruby_dir = non_empty_env.call("RUBY_DIR")
 psych_dir = non_empty_env.call("PSYCH_DIR") || "tmp/gems/psych"
-max_gen_input = Integer(non_empty_env.call("FUZZ_GEN_MAX_INPUT_SIZE") || "512")
 max_yaml_input = Integer(non_empty_env.call("FUZZ_MAX_INPUT_SIZE") || "4096")
-
-gen_env = {
-  FUZZ_RUBY_LOOP: non_empty_env.call("FUZZ_PSYCH_LOOP") || non_empty_env.call("FUZZ_RUBY_LOOP") || "1000",
-  FUZZ_RUBY_CHECK_EXCEPTIONS: non_empty_env.call("FUZZ_RUBY_CHECK_EXCEPTIONS") || "1",
-  FUZZ_RUBY_NO_AUTODICT: non_empty_env.call("FUZZ_RUBY_NO_AUTODICT") || "1",
-  FUZZ_RUBY_MAX_INPUT_SIZE: max_gen_input.to_s,
-  FUZZ_PSYCH_CHECK_DUMP_ERRORS: non_empty_env.call("FUZZ_PSYCH_CHECK_DUMP_ERRORS") || "1",
-  FUZZ_PSYCH_CHECK_REPARSE: non_empty_env.call("FUZZ_PSYCH_CHECK_REPARSE") || "1",
-  AFL_FAST_CAL: non_empty_env.call("AFL_FAST_CAL") || "1",
-  AFL_SYNC_TIME: non_empty_env.call("AFL_SYNC_TIME") || "30"
-}
 
 raw_env = {
   FUZZ_RUBY_LOOP: non_empty_env.call("FUZZ_PSYCH_LOOP") || non_empty_env.call("FUZZ_RUBY_LOOP") || "1000",
@@ -73,15 +58,6 @@ PSYCH_RAW_OPTS = PSYCH_BASE_OPTS.merge(
   instrument_ruby: ["#{psych_dir}/lib"]
 ).freeze
 
-PSYCH_GEN_OPTS = PSYCH_BASE_OPTS.merge(
-  harness: "harnesses/psych_gen/harness.rb",
-  input_formatter: "harnesses/psych_gen/input_formatter.rb",
-  instrument_ruby: [
-    "harnesses/psych_gen/yaml_gen.rb",
-    "#{psych_dir}/lib"
-  ]
-).freeze
-
 RubyFuzzer.campaign "psych_hybrid" do
   workspace "tmp/fuzz-psych-hybrid", build_dir: "tmp/fuzz-psych-hybrid/build"
   defaults max_input_size: max_yaml_input
@@ -98,12 +74,6 @@ ruby :cruby,
              ref: non_empty_env.call("PSYCH_REF") || PSYCH_DEFAULT_REF,
              check: "ext/psych",
              dir: psych_dir
-
-  corpus_generator :corpus_psych_gen,
-                   source: :cruby,
-                   script: "harnesses/psych_gen/gen_seeds.rb",
-                   dir: "corpus-psych-gen",
-                   max_input_size: max_gen_input
 
   corpus_generator :corpus_psych_raw,
                    source: :cruby,
@@ -123,62 +93,41 @@ ruby :cruby,
   fuzzer "fuzz.psych.libfyaml.ubsan",  **PSYCH_RAW_OPTS, mode: "libfyaml", vm_check: true,  ijon: false, cmp: false, sanitizers: [:ubsan],       afl: :pcguard
   fuzzer "fuzz.psych.libfyaml.asan",   **PSYCH_RAW_OPTS, mode: "libfyaml", vm_check: true,  ijon: false, cmp: false, sanitizers: %i[asan ubsan], afl: :pcguard
 
-  # Bytecode YAML generator fuzzers
-  fuzzer "fuzz.psych_gen.libyaml.fast",   **PSYCH_GEN_OPTS, mode: "libyaml",  vm_check: false, ijon: false, cmp: false, sanitizers: [],             afl: :pcguard
-  fuzzer "fuzz.psych_gen.libyaml.cmplog", **PSYCH_GEN_OPTS, mode: "libyaml",  vm_check: false, ijon: false, cmp: true,  sanitizers: [],             afl: :cmplog
-  fuzzer "fuzz.psych_gen.libyaml.ijon",   **PSYCH_GEN_OPTS, mode: "libyaml",  vm_check: false, ijon: true,  cmp: true,  sanitizers: [],             afl: :pcguard
-  fuzzer "fuzz.psych_gen.libfyaml.fast",  **PSYCH_GEN_OPTS, mode: "libfyaml", vm_check: false, ijon: false, cmp: false, sanitizers: [],             afl: :pcguard
-
-  sync_group "gen", dir: "afl-gen"
   sync_group "afl", dir: "afl", primary: true
 
-  # Continuous bytecode -> raw YAML bridge exporting into AFL++ -F dir
-  bridge :psych_gen_bridge,
-         from: "gen",
-         generator: "harnesses/psych_gen/yaml_gen.rb",
-         source: :cruby,
-         fuzzer: "fuzz.psych_gen.libyaml.fast",
-         seeds_dir: "tmp/fuzz-psych-hybrid/gen-exported",
-         worker_id: :"gen-bridge",
-         max_input_size: max_yaml_input,
-         prefix: "yaml",
-         color: "#c084fc"
-
-  # 4 bytecode YAML generator workers (FrameShift ON)
+  # 4 LibAFL BytecodePluginMutator workers rendering YAML via libyaml_gen.so
   [
-    { id: :"gen-main",     fuzzer: "fuzz.psych_gen.libyaml.fast",  role: :main, cmplog: "fuzz.psych_gen.libyaml.cmplog", schedule: "explore", afl_flags: [],          env: {}, color: "#60a5fa" },
-    { id: :"gen-havoc",    fuzzer: "fuzz.psych_gen.libyaml.fast",  role: nil,   cmplog: nil,                             schedule: "coe",     afl_flags: ["-L", "0"], env: {}, color: "#93c5fd" },
-    { id: :"gen-ijon",     fuzzer: "fuzz.psych_gen.libyaml.ijon",  role: nil,   cmplog: nil,                             schedule: "fast",    afl_flags: [],          env: {}, color: "#f59e0b" },
-    { id: :"gen-libfyaml", fuzzer: "fuzz.psych_gen.libfyaml.fast", role: nil,   cmplog: nil,                             schedule: "explore", afl_flags: [],          env: { FUZZ_PSYCH_CHECK_REPARSE: "0" }, color: "#34d399" }
+    { id: :"gen-main",     fuzzer: "fuzz.psych.libyaml.fast",  role: nil, schedule: "explore", only: "1", env: {}, color: "#60a5fa" },
+    { id: :"gen-havoc",    fuzzer: "fuzz.psych.libyaml.fast",  role: nil, schedule: "coe",     only: "0", env: {}, color: "#93c5fd" },
+    { id: :"gen-ijon",     fuzzer: "fuzz.psych.libyaml.ijon",  role: nil, schedule: "fast",    only: "1", env: {}, color: "#f59e0b" },
+    { id: :"gen-libfyaml", fuzzer: "fuzz.psych.libfyaml.fast", role: nil, schedule: "explore", only: "1", env: { FUZZ_PSYCH_CHECK_REPARSE: "0" }, color: "#34d399" }
   ].each do |w|
-    worker w[:id], fuzzer: w[:fuzzer], sync_group: "gen", afl_role: w[:role] do
-      cmplog w[:cmplog] if w[:cmplog]
+    worker w[:id], fuzzer: w[:fuzzer], sync_group: "afl", afl_role: w[:role] do
       schedule w[:schedule]
-      seeds from: :corpus_psych_gen, filter: :self_pass, cache_key: "#{w[:fuzzer]}_pass"
-      dict :none
-      max_input_size max_gen_input
-      afl_flags(*w[:afl_flags]) unless w[:afl_flags].empty?
+      seeds from: :corpus_psych_raw, filter: :self_pass, cache_key: "#{w[:fuzzer]}_pass"
+      dict "psych.dict"
+      gen_plugin "libyaml_gen.so"
+      max_input_size max_yaml_input
       mem_limit :none
-      env(**gen_env.merge(w[:env]))
+      env(**raw_env.merge(w[:env]), AFL_CUSTOM_MUTATOR_ONLY: w[:only])
       color w[:color]
     end
   end
 
-  # 6 raw-byte libyaml workers (main ingests exported YAMLs via -F foreign sync)
+  # 6 raw-byte libyaml workers sharing `afl` sync group
   [
-    { id: :"libyaml-main",  fuzzer: "fuzz.psych.libyaml.fast",  role: :main, cmplog: "fuzz.psych.libyaml.cmplog", foreign: true,  schedule: "explore", afl_flags: [],          env: {}, color: "#38bdf8" },
-    { id: :"libyaml-fast",  fuzzer: "fuzz.psych.libyaml.fast",  role: nil,   cmplog: nil,                         foreign: false, schedule: "fast",    afl_flags: [],          env: {}, color: "#7dd3fc" },
-    { id: :"libyaml-ijon",  fuzzer: "fuzz.psych.libyaml.ijon",  role: nil,   cmplog: nil,                         foreign: false, schedule: "coe",     afl_flags: ["-L", "0"], env: {}, color: "#fbbf24" },
-    { id: :"libyaml-ubsan", fuzzer: "fuzz.psych.libyaml.ubsan", role: nil,   cmplog: nil,                         foreign: false, schedule: "fast",    afl_flags: [],          env: {}, color: "#0ea5e9" },
-    { id: :"libyaml-asan1", fuzzer: "fuzz.psych.libyaml.asan",  role: nil,   cmplog: nil,                         foreign: false, schedule: "explore", afl_flags: [],          env: {}, color: "#f43f5e" },
-    { id: :"libyaml-asan2", fuzzer: "fuzz.psych.libyaml.asan",  role: nil,   cmplog: nil,                         foreign: false, schedule: "rare",    afl_flags: [],          env: { FUZZ_PSYCH_CHECK_ROUNDTRIP_EQ: non_empty_env.call("FUZZ_PSYCH_CHECK_ROUNDTRIP_EQ") || "1" }, color: "#e11d48" }
+    { id: :"libyaml-main",  fuzzer: "fuzz.psych.libyaml.fast",  role: :main, cmplog: "fuzz.psych.libyaml.cmplog", schedule: "explore", afl_flags: [],          env: {}, color: "#38bdf8" },
+    { id: :"libyaml-fast",  fuzzer: "fuzz.psych.libyaml.fast",  role: nil,   cmplog: nil,                         schedule: "fast",    afl_flags: [],          env: {}, color: "#7dd3fc" },
+    { id: :"libyaml-ijon",  fuzzer: "fuzz.psych.libyaml.ijon",  role: nil,   cmplog: nil,                         schedule: "coe",     afl_flags: ["-L", "0"], env: {}, color: "#fbbf24" },
+    { id: :"libyaml-ubsan", fuzzer: "fuzz.psych.libyaml.ubsan", role: nil,   cmplog: nil,                         schedule: "fast",    afl_flags: [],          env: {}, color: "#0ea5e9" },
+    { id: :"libyaml-asan1", fuzzer: "fuzz.psych.libyaml.asan",  role: nil,   cmplog: nil,                         schedule: "explore", afl_flags: [],          env: {}, color: "#f43f5e" },
+    { id: :"libyaml-asan2", fuzzer: "fuzz.psych.libyaml.asan",  role: nil,   cmplog: nil,                         schedule: "rare",    afl_flags: [],          env: { FUZZ_PSYCH_CHECK_ROUNDTRIP_EQ: non_empty_env.call("FUZZ_PSYCH_CHECK_ROUNDTRIP_EQ") || "1" }, color: "#e11d48" }
   ].each do |w|
     worker w[:id], fuzzer: w[:fuzzer], sync_group: "afl", afl_role: w[:role] do
       cmplog w[:cmplog] if w[:cmplog]
       schedule w[:schedule]
       seeds from: :corpus_psych_raw, filter: :self_pass, cache_key: "#{w[:fuzzer]}#{w[:env].empty? ? '' : '_eq'}_pass"
       dict "psych.dict"
-      foreign_sync :psych_gen_bridge if w[:foreign]
       afl_flags(*w[:afl_flags]) unless w[:afl_flags].empty?
       mem_limit :none
       env(**raw_env.merge(w[:env]))

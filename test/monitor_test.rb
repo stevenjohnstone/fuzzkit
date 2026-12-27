@@ -7,39 +7,33 @@ require_relative "../bin/monitor"
 class FuzzMonitorTest < Minitest::Test
   def create_fake_afl_dir(root)
     afl_dir = File.join(root, "afl")
-    w1 = File.join(afl_dir, "w-main")
-    FileUtils.mkdir_p(File.join(w1, "queue"))
-    File.write(File.join(w1, "fuzzer_stats"), <<~STATS)
-      start_time        : 1700000000
-      last_update       : 1700000100
-      run_time          : 100
-      fuzzer_pid        : 123
-      cycles_done       : 1
-      execs_done        : 25000
-      execs_per_sec     : 250.00
-      corpus_count      : 100
-      corpus_favored    : 20
-      corpus_found      : 60
-      corpus_imported   : 40
-      max_depth         : 3
-      cur_item          : 5
-      pending_favs      : 2
-      pending_total     : 10
-      bitmap_cvg        : 12.50%
-      saved_crashes     : 2
-      saved_hangs       : 1
-      edges_found       : 1250
-      total_edges       : 10000
-      var_byte_count    : 100
-      stability         : 92.00%
-      afl_banner        : fuzz.cruby.fast
-    STATS
-    File.write(File.join(w1, "plot_data"), <<~PLOT)
-      # relative_time, cycles_done, cur_item, corpus_count, pending_total, pending_favs, map_size, saved_crashes, saved_hangs, max_depth, execs_per_sec, total_execs, edges_found
-      10, 0, 1, 50, 49, 10, 8.00%, 0, 0, 1, 200.00, 2000, 800
-      60, 0, 3, 80, 77, 15, 10.50%, 1, 0, 2, 240.00, 14000, 1050
-      100, 1, 5, 100, 10, 2, 12.50%, 2, 1, 3, 250.00, 25000, 1250
-    PLOT
+    FileUtils.mkdir_p(afl_dir)
+    db = File.join(root, "corpus.db")
+    py = <<~PY
+      import sqlite3, sys
+      conn = sqlite3.connect(sys.argv[1])
+      conn.executescript("""
+        CREATE TABLE blobs (sha256 BLOB PRIMARY KEY, len INT, data BLOB);
+        CREATE TABLE entries (id INTEGER PRIMARY KEY, sha256 BLOB, worker TEXT, arm INT, is_crash INT DEFAULT 0);
+        CREATE TABLE worker_stats (
+          worker TEXT PRIMARY KEY, start_time INT, map_size INT, execs INT,
+          execs_per_sec REAL, corpus_count INT, edges INT, crashes INT,
+          timeouts INT, stability REAL, updated_at INT
+        );
+        CREATE TABLE stats_history (
+          ts INT, worker TEXT, execs INT, execs_per_sec REAL,
+          corpus_count INT, edges INT, crashes INT, timeouts INT
+        );
+      """)
+      conn.execute(
+        "INSERT INTO worker_stats VALUES ('w-main', 1700000000, 10000, 25000, 250.0, 100, 1250, 2, 1, 92.0, 1700000100)"
+      )
+      conn.execute("INSERT INTO stats_history VALUES (1700000010, 'w-main', 2000, 200.0, 50, 800, 0, 0)")
+      conn.execute("INSERT INTO stats_history VALUES (1700000060, 'w-main', 14000, 240.0, 80, 1050, 1, 0)")
+      conn.execute("INSERT INTO stats_history VALUES (1700000100, 'w-main', 25000, 250.0, 100, 1250, 2, 1)")
+      conn.commit()
+    PY
+    assert system("python3", "-c", py, db)
     afl_dir
   end
 

@@ -258,6 +258,150 @@ size_t pm_mut_emit_typed_crossover(
     return pm_mut_emit_replace(w, src, src_len, x.start, x.length, src_b + y.start, y.length, parens);
 }
 
+static size_t emit_gadget_pack_mutation(
+    prism_mutator_t *m,
+    out_writer_t *w,
+    const uint8_t *src,
+    size_t src_len,
+    mut_span_t x,
+    const uint8_t *y_ptr,
+    size_t y_len
+) {
+    uint32_t enabled[7];
+    size_t n = 0;
+    if (m->gadget_mask & PM_GADGET_TIME)      enabled[n++] = PM_GADGET_TIME;
+    if (m->gadget_mask & PM_GADGET_IOBUFFER)  enabled[n++] = PM_GADGET_IOBUFFER;
+    if (m->gadget_mask & PM_GADGET_OBJSPACE)  enabled[n++] = PM_GADGET_OBJSPACE;
+    if (m->gadget_mask & PM_GADGET_TRANSCODE) enabled[n++] = PM_GADGET_TRANSCODE;
+    if (m->gadget_mask & PM_GADGET_RACTOR)    enabled[n++] = PM_GADGET_RACTOR;
+    if (m->gadget_mask & PM_GADGET_STRSCAN)   enabled[n++] = PM_GADGET_STRSCAN;
+    if (m->gadget_mask & PM_GADGET_ZLIB)      enabled[n++] = PM_GADGET_ZLIB;
+    if (n == 0) {
+        return 0;
+    }
+
+    const uint8_t *x_ptr = src + x.start;
+    size_t x_len = x.length;
+    size_t x_end = (size_t) x.start + (size_t) x.length;
+
+    ow_put(w, src, x.start);
+
+    uint32_t pack = enabled[rng_below(m, n)];
+    switch (pack) {
+        case PM_GADGET_TIME:
+            switch (rng_below(m, 5)) {
+                case 0:
+                    ow_puts(w, "Time.new(2024, 2, 29, 23, 59, ("); ow_put(w, x_ptr, x_len); ow_puts(w, "), '+09:00').then { |t| [t.strftime('%Y-%m-%dT%H:%M:%S.%9N%z %Z %a %b %U %W %G-W%V-%u'), t.round(3), t.floor(2), t.ceil(2), t.subsec] }");
+                    break;
+                case 1:
+                    ow_puts(w, "(class _TZ; def local_to_utc(t); t - 3600; end; def utc_to_local(t); t + 3600; end; def abbr(t); 'FZ'; end; end; _tz = _TZ.new; _t = Time.new(2024, 6, 15, 12, 0, 0, _tz); [_t.getlocal(_tz), _t.localtime(_tz), _t + ("); ow_put(w, x_ptr, x_len); ow_puts(w, ")])");
+                    break;
+                case 2:
+                    ow_puts(w, "Time.at(("); ow_put(w, x_ptr, x_len); ow_puts(w, "), ("); ow_put(w, y_ptr, y_len); ow_puts(w, "), :nsec, in: '+05:30').then { |t| [t.to_r, t.to_f, t.to_a, t.getutc, t.gmt?, t.dst?, t.zone, t.utc_offset] }");
+                    break;
+                case 3:
+                    ow_puts(w, "Time.utc(1970, 1, 1).then { |t| [t - ("); ow_put(w, x_ptr, x_len); ow_puts(w, "), t + ("); ow_put(w, y_ptr, y_len); ow_puts(w, "), t <=> Time.at(0), t.hash, t.eql?(Time.at(0))] }");
+                    break;
+                default:
+                    ow_puts(w, "Time.local(2038, 1, 19, 3, 14, 7).then { |t| [t.monday?, t.sunday?, t.yday, t.wday, t.tv_nsec, t.inspect] }");
+                    break;
+            }
+            break;
+        case PM_GADGET_IOBUFFER:
+            switch (rng_below(m, 5)) {
+                case 0:
+                    ow_puts(w, "IO::Buffer.new(64).then { |b| b.set_string(("); ow_put(w, x_ptr, x_len); ow_puts(w, ").to_s); [b.get_value(:U32, 0), b.get_value(:s64, 0), b.get_value(:f64, 0), b.slice(0, 16).get_string] }");
+                    break;
+                case 1:
+                    ow_puts(w, "IO::Buffer.new(32).then { |b| b.set_value(:u32, 0, ("); ow_put(w, x_ptr, x_len); ow_puts(w, ").to_i); b.set_values([:U8, :S16, :u32], 0, [1, -2, ("); ow_put(w, y_ptr, y_len); ow_puts(w, ").to_i]); b.values(:U8, 0, 8) }");
+                    break;
+                case 2:
+                    ow_puts(w, "IO::Buffer.new(32).then { |b| b2 = IO::Buffer.new(16); b2.clear(0xff); b.copy(b2, 4, 8, 0); b.and!(b2); b.or!(b2); b.xor!(b2); b.not!; b.hexdump }");
+                    break;
+                case 3:
+                    ow_puts(w, "IO::Buffer.for(("); ow_put(w, x_ptr, x_len); ow_puts(w, ").to_s.dup).then { |b| b.locked { b.each(:U8, 0, 4).to_a }; b.resize(48); b.transfer.size }");
+                    break;
+                default:
+                    ow_puts(w, "IO::Buffer.new(16, IO::Buffer::MAPPED).then { |b| b.pwrite(("); ow_put(w, x_ptr, x_len); ow_puts(w, ").to_s, 0); b.pread(8, 0); b.free }");
+                    break;
+            }
+            break;
+        case PM_GADGET_OBJSPACE:
+            switch (rng_below(m, 3)) {
+                case 0:
+                    ow_puts(w, "(require 'objspace'; _o = ("); ow_put(w, x_ptr, x_len); ow_puts(w, "); [ObjectSpace.memsize_of(_o), ObjectSpace.reachable_objects_from(_o)&.size, ObjectSpace.dump(_o), ObjectSpace.internal_class_of(_o)])");
+                    break;
+                case 1:
+                    ow_puts(w, "(require 'objspace'; [ObjectSpace.count_objects_size, ObjectSpace.count_tdata_objects, ObjectSpace.count_imemo_objects, ObjectSpace.memsize_of_all])");
+                    break;
+                default:
+                    ow_puts(w, "(require 'objspace'; ObjectSpace.trace_object_allocations { _v = ("); ow_put(w, x_ptr, x_len); ow_puts(w, "); [ObjectSpace.allocation_sourcefile(_v), ObjectSpace.allocation_sourceline(_v), ObjectSpace.allocation_generation(_v)] })");
+                    break;
+            }
+            break;
+        case PM_GADGET_TRANSCODE:
+            switch (rng_below(m, 4)) {
+                case 0:
+                    ow_puts(w, "Encoding::Converter.new('UTF-8', 'UTF-16BE', undef: :replace, invalid: :replace, replace: '?').then { |ec| _o = +''.b; [ec.primitive_convert(("); ow_put(w, x_ptr, x_len); ow_puts(w, ").to_s.dup, _o, nil, 64), ec.finish, ec.primitive_errinfo, _o] }");
+                    break;
+                case 1:
+                    ow_puts(w, "Encoding::Converter.new('UTF-8', 'ISO-2022-JP', crlf_newline: true, xml: :attr).then { |ec| ec.convert(("); ow_put(w, x_ptr, x_len); ow_puts(w, ").to_s) + ec.finish }");
+                    break;
+                case 2:
+                    ow_puts(w, "Encoding::Converter.new('EUC-JP', 'Shift_JIS', universal_newline: true).then { |ec| _o = +''.b; ec.primitive_convert(("); ow_put(w, x_ptr, x_len); ow_puts(w, ").to_s.b, _o, nil, 32, partial_input: true); ec.putback(1); ec.insert_output('?'); ec.last_error }");
+                    break;
+                default:
+                    ow_puts(w, "(("); ow_put(w, x_ptr, x_len); ow_puts(w, ").to_s.encode('UTF-32LE', 'UTF-8', invalid: :replace, undef: :replace, fallback: ->(c) { c.ord.to_s }))");
+                    break;
+            }
+            break;
+        case PM_GADGET_RACTOR:
+            switch (rng_below(m, 4)) {
+                case 0:
+                    ow_puts(w, "(Ractor.make_shareable(("); ow_put(w, x_ptr, x_len); ow_puts(w, ").dup) rescue nil)");
+                    break;
+                case 1:
+                    ow_puts(w, "(_p = Ractor::Port.new; _p.send(("); ow_put(w, x_ptr, x_len); ow_puts(w, ").to_s.freeze); _p.receive; _p.close)");
+                    break;
+                case 2:
+                    ow_puts(w, "(Ractor.shareable_proc { "); ow_put(w, x_ptr, x_len); ow_puts(w, " } rescue nil)");
+                    break;
+                default:
+                    ow_puts(w, "(Thread.new { Thread.current[:_k] = ("); ow_put(w, x_ptr, x_len); ow_puts(w, "); Thread.pass; Thread.current.keys }.value rescue nil)");
+                    break;
+            }
+            break;
+        case PM_GADGET_STRSCAN:
+            switch (rng_below(m, 2)) {
+                case 0:
+                    ow_puts(w, "(require 'strscan'; StringScanner.new(("); ow_put(w, x_ptr, x_len); ow_puts(w, ").to_s, fixed_anchor: true).then { |s| [s.scan(/\\w+/), s.scan_until(/./), s.check(/.+/), s.peek(4), s.captures, s.named_captures, s.unscan, s.terminate] rescue nil })");
+                    break;
+                default:
+                    ow_puts(w, "(require 'strscan'; StringScanner.new(("); ow_put(w, x_ptr, x_len); ow_puts(w, ").to_s).then { |s| s.skip_until(/./); s.getch; s.get_byte; s.matched_size; s.pre_match; s.post_match; s.reset })");
+                    break;
+            }
+            break;
+        default: /* PM_GADGET_ZLIB */
+            switch (rng_below(m, 3)) {
+                case 0:
+                    ow_puts(w, "(require 'zlib'; _d = Zlib::Deflate.new(Zlib::BEST_COMPRESSION, Zlib::MAX_WBITS, 8, Zlib::FILTERED); _z = _d.deflate(("); ow_put(w, x_ptr, x_len); ow_puts(w, ").to_s, Zlib::SYNC_FLUSH) + _d.finish; _i = Zlib::Inflate.new; _i.inflate(_z) + _i.finish)");
+                    break;
+                case 1:
+                    ow_puts(w, "(require 'zlib'; require 'stringio'; _io = StringIO.new(+''); Zlib::GzipWriter.wrap(_io) { |gz| gz.write(("); ow_put(w, x_ptr, x_len); ow_puts(w, ").to_s) }; _io.rewind; Zlib::GzipReader.new(_io).read)");
+                    break;
+                default:
+                    ow_puts(w, "(require 'zlib'; [Zlib.crc32(("); ow_put(w, x_ptr, x_len); ow_puts(w, ").to_s), Zlib.adler32(("); ow_put(w, y_ptr, y_len); ow_puts(w, ").to_s), Zlib.crc32_combine(1, 2, 3), Zlib.adler32_combine(1, 2, 3)])");
+                    break;
+            }
+            break;
+    }
+
+    if (x_end < src_len) {
+        ow_put(w, src + x_end, src_len - x_end);
+    }
+    return w->len;
+}
+
 size_t pm_mut_emit_runtime_mutation(
     prism_mutator_t *m,
     out_writer_t *w,
@@ -268,6 +412,22 @@ size_t pm_mut_emit_runtime_mutation(
     const uint8_t *src_b
 ) {
     size_t mode = rng_below(m, 20);
+    if (m->gadget_mask != 0 && mode < 7) {
+        /* 35% when PRISM_MUTATOR_GADGETS is enabled: emit a targeted stdlib/core gadget */
+        mut_span_t gx = pm_mut_pick_value_node(m, idx_a);
+        const uint8_t *gy_ptr;
+        size_t gy_len;
+        if (idx_b != NULL && src_b != NULL && idx_b->node_count > 0 && rng_below(m, 2) == 0) {
+            mut_span_t gy = pm_mut_pick_value_node(m, idx_b);
+            gy_ptr = src_b + gy.start;
+            gy_len = gy.length;
+        } else {
+            mut_span_t gy = pm_mut_pick_value_node(m, idx_a);
+            gy_ptr = src + gy.start;
+            gy_len = gy.length;
+        }
+        return emit_gadget_pack_mutation(m, w, src, src_len, gx, gy_ptr, gy_len);
+    }
     if (mode < 8) {
         /* 40%: Type-matched method chain on a value expression X */
         mut_span_t x = pm_mut_pick_value_node(m, idx_a);
@@ -402,7 +562,7 @@ size_t pm_mut_emit_runtime_mutation(
                 break;
             case 30:
                 /* ext/objspace: memsize_of / reachable_objects_from / dump */
-                ow_puts(w, "(ObjectSpace.memsize_of("); ow_put(w, x_ptr, x_len); ow_puts(w, "); ObjectSpace.reachable_objects_from("); ow_put(w, x_ptr, x_len); ow_puts(w, "); ObjectSpace.dump("); ow_put(w, x_ptr, x_len); ow_puts(w, "))");
+                ow_puts(w, "(require 'objspace'; ObjectSpace.memsize_of("); ow_put(w, x_ptr, x_len); ow_puts(w, "); ObjectSpace.reachable_objects_from("); ow_put(w, x_ptr, x_len); ow_puts(w, "); ObjectSpace.dump("); ow_put(w, x_ptr, x_len); ow_puts(w, "))");
                 break;
             case 31:
                 /* JSON C parser/generator */

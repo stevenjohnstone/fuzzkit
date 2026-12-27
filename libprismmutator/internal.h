@@ -162,6 +162,15 @@ typedef enum {
 #define PM_BANDIT_ARMS 10u
 #define PM_BANDIT_NODE_TYPES 256u
 
+#define PM_GADGET_TIME       (1u << 0)
+#define PM_GADGET_IOBUFFER   (1u << 1)
+#define PM_GADGET_OBJSPACE   (1u << 2)
+#define PM_GADGET_TRANSCODE  (1u << 3)
+#define PM_GADGET_RACTOR     (1u << 4)
+#define PM_GADGET_STRSCAN    (1u << 5)
+#define PM_GADGET_ZLIB       (1u << 6)
+#define PM_GADGET_ALL        0x7fu
+
 typedef struct {
     uint64_t rng;
     size_t header_bytes;
@@ -169,6 +178,7 @@ typedef struct {
     size_t header_bit_count;
     bool repair_errors;
     bool rbs_mode;
+    uint32_t gadget_mask;
     unsigned validate_parse_retries;
     mut_profile_t profile;
     mut_bandit_mode_t bandit_mode;
@@ -396,5 +406,20 @@ size_t pm_mut_emit_torture(
     const ast_index_t *idx_b,
     const uint8_t *src_b
 );
+
+/* Structured metadata ABI for non-filename-based engines (e.g. LibAFL) */
+typedef struct {
+    uint8_t  valid;
+    uint8_t  has_node_type;
+    uint8_t  arm;
+    uint8_t  _pad;
+    uint16_t node_type;
+    uint16_t _pad2;
+    uint32_t node_idx;
+} pm_meta_t;
+
+void pm_mut_get_last_meta(void *data, pm_meta_t *out);
+void pm_mut_set_focus(void *data, const pm_meta_t *in);
+void pm_mut_reward(void *data, const pm_meta_t *in);
 
 #endif /* PRISM_MUTATOR_INTERNAL_H */

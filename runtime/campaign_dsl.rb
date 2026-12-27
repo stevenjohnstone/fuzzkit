@@ -208,6 +208,8 @@ module RubyFuzzer
       def keep_open_on_exit(flag = true) = (@spec["keep_open_on_exit"] = !!flag)
       def color(val) = (@spec["color"] = val.to_s)
       def generator(val) = (@spec["generator"] = val.to_s)
+      def grammar(val) = (@spec["grammar"] = val.to_s)
+      def gen_plugin(val) = (@spec["gen_plugin"] = val.to_s)
 
       def mem_limit(val)
         @spec["mem_limit"] = (val.to_s == "none" ? "none" : Integer(val))

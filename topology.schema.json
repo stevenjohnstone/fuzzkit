@@ -1780,6 +1780,14 @@
         "aux_fuzzer": {
           "$ref": "#/$defs/identifier"
         },
+        "grammar": {
+          "type": "string",
+          "minLength": 1
+        },
+        "gen_plugin": {
+          "type": "string",
+          "minLength": 1
+        },
         "sync_group": {
           "$ref": "#/$defs/identifier"
         },

@@ -38,7 +38,7 @@ fuzzkit fuzz harness.rb --runtime docker           # explicit override
 | `FUZZ_TMPFS_FLAGS` | `--tmpfs /tmp:rw,exec,mode=1777` | Tmpfs mount flags passed to `run_cmd`. |
 | `FUZZ_CCACHE_VOLUME` | `ruby-fuzzer-ccache` | Named volume mounted at `/ccache` when `FUZZ_CCACHE != 0`. |
 | `FUZZ_HERMETIC` | `0` | Set to `1` (or pass `--hermetic`) to use a per-run named volume instead of a host bind mount. |
-| `FUZZ_VOLUME_SIZE` | `64G` | Sparse volume size passed via `-s` on Apple `container` (~4.2M ext4 inodes for multi-worker AFL++ queues; `docker`/`podman` grow dynamically). |
+| `FUZZ_VOLUME_SIZE` | `64G` | Sparse volume size passed via `-s` on Apple `container` (headroom for build artifacts, LLVM coverage profiles, and SQLite `corpus.db`; `docker`/`podman` grow dynamically). |
 | `FUZZ_SHARED_CACHE` | `1` | Mount shared `ruby-fuzzer-cache` volume at `/ruby-fuzzer/tmp/ruby-afl-cache` in hermetic mode. |
 
 ## Key Behavioral Differences (Docker vs. Apple `container`)
@@ -74,7 +74,7 @@ Workspace storage (`runtime/lib/campaign/workspace_backend.rb`) is orthogonal to
 ./bin/campaign.rb report   --run-id <id>
 ./bin/campaign.rb stop     --run-id <id> --no-post
 
-# Pull compact artifacts (report/, triage clusters & input.min*, build/fuzz.versions.json, logs/, fuzzer_stats)
+# Pull compact artifacts (report/, triage clusters & input.min*, build/fuzz.versions.json, logs/, stats)
 ./bin/campaign.rb pull --run-id <id> [--out-dir ./tmp/out] [--full]
 
 # Or log directly to bugs/RUNS.jsonl / bugs/RUNS.md (pulls into a temp dir)
@@ -100,9 +100,9 @@ Measured sequentially on **Apple M3 Ultra (28 cores, 96 GB RAM, macOS 27.2.1)** 
 | Apple `container` hermetic volume | `ext4` | `0.021s` | `0.002s` | `0.006s` | `0.003s` | **`0.032s`** | **`33.6×`** | **`59,137 exec/s`** (`591,549` execs, `1,868` paths, `98.56%` stab) |
 
 **Takeaways:**
-- **Metadata-heavy I/O is ~25–34× faster** on a hermetic `ext4` volume than on macOS host bind mounts (`stat` is `67.5×` faster and `unlink` is `95×` faster vs. Docker's `fakeowner`). That eliminates the biggest bottleneck in `extconf.rb` builds, multi-worker queue syncing, hybrid `bytecode_bridge` exports, `live_triage`, and `llvm-cov` profile merges.
-- **Even a single AFL++ worker is ~9.5% faster** (`59.1k` vs. `53.9k exec/s`) because queue writes and `fuzzer_stats` updates stay inside the guest `ext4` filesystem; the margin widens further at 16+ workers.
-- **Build times**: a full 13-target `psych_hybrid` build (AFL++ passes + `psych@v5.5.5` for both `libyaml` and `libfyaml` across `fast`/`cmplog`/`ijon`/`ubsan`/`asan`, warm `ruby-fuzzer-cache`) completed in **`23.4s`** on a hermetic `ext4` volume.
+- **Metadata-heavy I/O is ~25–34× faster** on a hermetic `ext4` volume than on macOS host bind mounts (`stat` is `67.5×` faster and `unlink` is `95×` faster vs. Docker's `fakeowner`). That eliminates the biggest bottleneck in `extconf.rb` builds, `live_triage`, and `llvm-cov` profile merges.
+- **Even a single persistent-mode worker is ~9.5% faster** (`59.1k` vs. `53.9k exec/s` in this baseline measurement) on guest `ext4` vs. host bind mounts. Moving the fuzzing engine to **`fuzzkit-libafl`** (SQLite WAL `corpus.db` + zero-copy LLMP shared memory) further eliminates per-worker queue file churn and bridge exports altogether—see [`docs/performance.md`](performance.md).
+- **Build times**: a full `psych_hybrid` build (AFL++ passes + `psych@v5.5.5` for both `libyaml` and `libfyaml` across `fast`/`cmplog`/`ijon`/`ubsan`/`asan`, warm `ruby-fuzzer-cache`) completed in **`23.4s`** on a hermetic `ext4` volume.
 
 ## Writing a Custom Runtime Adapter
 
@@ -182,6 +182,6 @@ RubyFuzzer::Campaign::ContainerRuntime.register("my-vm", MyVmAdapter)
 
 1. **ASLR disable**: `setarch -R` (`personality(ADDR_NO_RANDOMIZE)`) must succeed for deterministic AFL++ and ASan runs.
 2. **Executable `/tmp`**: `/tmp` must allow `mmap(..., PROT_EXEC)` / executing scripts (AFL++ shared memory & coverage helpers).
-3. **`ptrace` / SysV SHM**: Required for ASan/LSan symbolization and AFL++ forkserver + bitmap/CmpLog shared memory.
-4. **PID 1 reaper**: Forward `SIGTERM` cleanly to `runtime/run.sh` (which saves unread seeds and shuts down `tmux`) and reap zombie workers.
+3. **`ptrace` / SysV SHM**: Required for ASan/LSan symbolization and `fuzzkit-libafl`'s AFL++ forkserver + bitmap/CmpLog/LLMP shared memory.
+4. **PID 1 reaper**: Forward `SIGTERM` cleanly to `runtime/run.sh` (which cleanly stops `fuzzkit-libafl` workers and flushes SQLite WAL state) and reap zombie workers.
 5. **Clean stdio & exit codes**: Keep `stdout` and `stderr` separated (suppress CLI progress bars/spinners in non-TTY runs) and propagate the guest process's exit code.

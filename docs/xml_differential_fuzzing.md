@@ -1,4 +1,4 @@
-# Star-Topology XML Differential Fuzzing & Hybrid Bytecode Islands
+# Star-Topology XML Differential Fuzzing & Hybrid C `gen_render` Plugins
 
 Comparing two parsers directly (`A` vs. `B`) is a classic fuzzing technique, but it hits three walls quickly:
 
@@ -6,7 +6,7 @@ Comparing two parsers directly (`A` vs. `B`) is a classic fuzzing technique, but
 2. **$O(N^2)$ comparison explosion**: Adding a third parser (`REXML`) requires writing and maintaining pairwise normalizers for every combination.
 3. **Brittle DOM adapters**: Every parser represents namespaces, CDATA, whitespace, comments, and entity references slightly differently in its Ruby object model. Hand-writing a canonicalizer across three DOM APIs inevitably hides real bugs or generates false positives.
 
-[`campaigns/xml.rb`](../campaigns/xml.rb) and [`campaigns/xml_hybrid.rb`](../campaigns/xml_hybrid.rb) solve all three with **star-topology differential fuzzing against a neutral C oracle (`libexpat`)** paired with **round-trip oracle re-parsing** and **hybrid bytecode-to-raw AFL++ islands**.
+[`campaigns/xml.rb`](../campaigns/xml.rb) and [`campaigns/xml_hybrid.rb`](../campaigns/xml_hybrid.rb) solve all three with **star-topology differential fuzzing against a neutral C oracle (`libexpat`)** paired with **round-trip oracle re-parsing** and **in-process C `gen_render` plugins over LLMP**.
 
 ---
 
@@ -48,56 +48,52 @@ Beyond strict DOM round-trips, [`harnesses/ox/harness.rb`](../harnesses/ox/harne
 
 ---
 
-## 2. Hybrid Bytecode-to-Raw Islands (`campaigns/xml_hybrid.rb`)
+## 2. Hybrid C `gen_render` Plugin + LLMP (`campaigns/xml_hybrid.rb`)
 
 Raw byte-level fuzzing is great at triggering edge-case syntax errors (unclosed quotes, invalid UTF-8, truncated tags, weird escape sequences), but it struggles to synthesize deeply nested, well-formed XML with matching start/end tags, namespaces, attributes, CDATA, processing instructions, and DOCTYPE declarations. Conversely, a pure structure-aware generator produces valid documents but rarely injects the subtle byte-level corruptions that trigger memory-safety and parser-smuggling bugs.
 
-[`campaigns/xml_hybrid.rb`](../campaigns/xml_hybrid.rb) gets the best of both worlds by running two cooperating AFL++ sync groups in one container connected by the Campaign DSL's `bridge` primitive:
+[`campaigns/xml_hybrid.rb`](../campaigns/xml_hybrid.rb) gets the best of both worlds in a **single `fuzzkit-libafl` LLMP sync group** with **zero bridge process** and **no separate `afl-gen` sync group**:
 
 ```mermaid
 flowchart LR
-    subgraph GenIsland["Sync Group: gen (4 workers)"]
-        G1["gen-main (fast + CmpLog)"]
-        G2["gen-havoc"]
+    subgraph GenWorkers["Plugin Workers (4 workers, libxmlgen.so)"]
+        G1["gen-main (fast)"]
+        G2["gen-havoc (fast)"]
         G3["gen-ijon"]
         G4["gen-asan"]
     end
 
-    Bridge["gen-bridge\n(runtime/bytecode_bridge.rb)"]
+    LLMP["Zero-Copy LLMP Shared Memory\n(Rendered XML + BytecodeMeta)"]
 
-    subgraph RawIsland["Sync Group: afl (12 workers)"]
-        R1["ox-main (fast + CmpLog)\nAFL++ -F foreign sync"]
+    subgraph RawWorkers["Raw-Byte Workers (12 workers)"]
+        R1["ox-main (fast + CmpLog)"]
         R2["ox-fast / ox-havoc"]
         R3["ox-ijon-1..2"]
         R4["ox-ubsan-1..3"]
         R5["ox-asan-1..4"]
     end
 
-    GenIsland -- "new bytecode queue entries" --> Bridge
-    Bridge -- "materialized & deduplicated XML\n(gen-exported/)" --> R1
-    R1 <--> R2
-    R1 <--> R3
-    R1 <--> R4
-    R1 <--> R5
+    GenWorkers <--> LLMP
+    LLMP <--> RawWorkers
 ```
 
-1. **Generator island (`gen`, 4 workers)**: Mutates compact bytecode programs (up to 512 bytes) decoded by [`harnesses/ox_gen/xml_gen.rb`](../harnesses/ox_gen/xml_gen.rb) into balanced XML documents covering tags, namespaces, entities, CDATA, comments, processing instructions, DOCTYPEs, and Ox `:limited` object tags.
-2. **Continuous bridge (`bridge :ox_gen_bridge`)**: Watches the `gen` island's queues using [`runtime/bytecode_bridge.rb`](../runtime/bytecode_bridge.rb), materializes each new bytecode input into raw XML, deduplicates by SHA-256, and writes it to `tmp/fuzz-xml-hybrid/gen-exported/`.
-3. **Raw-byte island (`afl`, 12 workers)**: `ox-main` continuously imports the exported XML documents via AFL++'s `-F` foreign-sync flag and unleashes raw byte mutations, `dict/ox.dict`, CmpLog, IJON, UBSan, and ASan on structurally rich documents that raw fuzzing could never build from scratch.
+1. **In-process C plugin workers (`gen-*`, 4 workers)**: `fuzzkit-libafl`'s `BytecodePluginMutator` mutates compact `BytecodeMeta` opcode streams in Rust, invokes `dlopen`'d `libxmlgen.so` (auto-built from [`harnesses/ox_gen/xml_gen_plugin.c`](../harnesses/ox_gen/xml_gen_plugin.c) by `bin/topology.rb build`) to render balanced XML documents (tags, namespaces, entities, CDATA, comments, processing instructions, DOCTYPEs, and Ox `:limited` object tags) at native C speed, executes `fuzz.ox.*` directly, and broadcasts both the rendered XML and `BytecodeMeta` over LLMP.
+2. **Raw-byte workers (`ox-*`, 12 workers)**: Receive LLMP-broadcast XML documents in microseconds with zero filesystem polling, and unleash raw byte mutations, `dict/ox.dict`, CmpLog, IJON, UBSan, and ASan on structurally rich documents that raw fuzzing could never build from scratch.
 
-In `campaigns/xml_hybrid.rb`, wiring the bridge takes ten lines of DSL:
+In `campaigns/xml_hybrid.rb`, wiring the plugin is a single `gen_plugin` declaration on the generator workers:
 
 ```ruby
-bridge :ox_gen_bridge,
-       from: "gen",
-       generator: "harnesses/ox_gen/xml_gen.rb",
-       source: :cruby,
-       fuzzer: "fuzz.ox_gen.fast",
-       seeds_dir: "tmp/fuzz-xml-hybrid/gen-exported",
-       worker_id: :"gen-bridge",
-       max_input_size: max_xml_input,
-       prefix: "xml"
+worker :"gen-main", fuzzer: "fuzz.ox.fast", sync_group: "afl" do
+  schedule "explore"
+  seeds from: :corpus_ox_raw, filter: :self_pass
+  dict "dict/ox.dict"
+  gen_plugin "libxmlgen.so"
+  max_input_size max_xml_input
+  mem_limit :none
+end
 ```
+
+In a 21-minute Ruby 4.1.0 benchmark, `xml_hybrid` reached **79.4M execs (62,981 exec/s)** and **5,063 edges (+147 edges and +2.92% Ruby line coverage over raw `xml`)**, storing all deduplicated inputs in a single SQLite WAL `corpus.db` (see [`docs/performance.md`](performance.md)).
 
 ---
 
@@ -107,13 +103,14 @@ bridge :ox_gen_bridge,
 # Build the fuzzing container once (if not already built)
 ./campaigns/xml_hybrid.rb docker-build
 
-# Validate, build, and run the 17-worker hybrid campaign (or ./campaigns/xml.rb for raw-only)
+# Validate, build (including libxmlgen.so), and run the 16-worker hybrid campaign (or ./campaigns/xml.rb for raw-only)
 ./campaigns/xml_hybrid.rb validate
 ./campaigns/xml_hybrid.rb run --duration 2h
 
 # Observe a detached run
 ./campaigns/xml_hybrid.rb run -d
 ./campaigns/xml_hybrid.rb attach
+./campaigns/xml_hybrid.rb monitor
 ./campaigns/xml_hybrid.rb stats
 
 # Generate triage clusters, HTML report, and progressive C + Ruby LLVM coverage
@@ -121,4 +118,4 @@ bridge :ox_gen_bridge,
 ./campaigns/xml_hybrid.rb inspect -- --samples 1
 ```
 
-Because the `gen` island works on bytecode inputs, `campaigns/xml_hybrid.rb` registers `input_formatter: "harnesses/ox_gen/input_formatter.rb"` so `triage`, `inspect`, and the HTML report automatically display the materialized XML document alongside the raw bytecode seed.
+Because `BytecodePluginMutator` renders XML before executing `fuzz.ox.*` and saving to `corpus.db`, every corpus entry and crash reproducer is already a standalone XML document ready for `triage`, `inspect`, and upstream bug reports.

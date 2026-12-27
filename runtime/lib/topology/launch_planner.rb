@@ -595,11 +595,25 @@ module RubyFuzzer
           "staged" => false
         }.compact
 
+        peer_import_groups = Array(w["peer_imports"]).filter_map { |pi| pi.is_a?(Hash) ? pi["group"]&.to_s : nil }.uniq
+        worker_hdr_bytes = if !fspec["header_bytes"].nil?
+                             Integer(fspec["header_bytes"])
+                           elsif w["env"].is_a?(Hash) && w["env"]["PRISM_MUTATOR_HEADER_BYTES"]
+                             Integer(w["env"]["PRISM_MUTATOR_HEADER_BYTES"])
+                           else
+                             fspec["shape"] == "cruby_exec" ? 4 : 0
+                           end
         worker_entries << {
           "id" => wid,
           "kind" => "afl",
           "fuzzer" => fspec.fetch("id"),
           "shape" => fspec.fetch("shape"),
+          "sync_group" => w["sync_group"]&.to_s,
+          "peer_import_groups" => peer_import_groups.empty? ? nil : peer_import_groups,
+          "header_bytes" => worker_hdr_bytes,
+          "ijon" => fspec["ijon"] ? true : nil,
+          "grammar" => w["grammar"] ? File.expand_path(w["grammar"].to_s, fuzz_root) : nil,
+          "gen_plugin" => w["gen_plugin"] ? File.expand_path(w["gen_plugin"].to_s, bin_dir) : nil,
           "tmpdir" => tmpdir,
           "input_dir" => input_dir,
           "output_dir" => out_dir,

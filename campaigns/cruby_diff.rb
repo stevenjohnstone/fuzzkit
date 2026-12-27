@@ -19,7 +19,7 @@ $LOAD_PATH.unshift(fuzz_lib) unless $LOAD_PATH.include?(fuzz_lib)
 require "ruby_fuzzer"
 
 DEFAULT_PRISM_REF = "c8bed4a27b52443d62ff79371280104f35a97ee5" unless defined?(DEFAULT_PRISM_REF)
-DEFAULT_RUBY_REF = "37ffba9a664888cc75125eafa0cdbafb3d40e5ab" unless defined?(DEFAULT_RUBY_REF)
+DEFAULT_RUBY_REF = "5798ffe0d7b14ed1885e462247e3e762a84aecc5" unless defined?(DEFAULT_RUBY_REF)
 
 non_empty_env = ->(key) do
   val = ENV[key].to_s.strip
@@ -31,7 +31,7 @@ ruby_dir = non_empty_env.call("RUBY_DIR")
 max_input = Integer(non_empty_env.call("FUZZ_MAX_INPUT_SIZE") || "512")
 max_input_large = Integer(non_empty_env.call("FUZZ_MAX_INPUT_SIZE_LARGE") || "2048")
 max_ops = non_empty_env.call("FUZZ_CRUBY_MAX_OPS") || "15000"
-timeout_ms = non_empty_env.call("FUZZ_CRUBY_TIMEOUT_MS") || "500"
+timeout_ms = non_empty_env.call("FUZZ_CRUBY_TIMEOUT_MS") || "0"
 
 diff_mode = non_empty_env.call("FUZZ_DIFF_MODE") || "jit"
 z_mode = diff_mode == "jit" ? "zjit" : diff_mode
@@ -124,7 +124,7 @@ RubyFuzzer.campaign "cruby-diff-#{campaign_slug}", source_path: campaign_source 
     peer_import group: "afl", worker: "main", alias: "peer_main"
     no_trim true
     mem_limit :none
-    env(**base_env.merge(FUZZ_CRUBY_JIT_DIFF: z_mode, AFL_CUSTOM_MUTATOR_ONLY: "1"))
+    env(**base_env.merge(FUZZ_CRUBY_JIT_DIFF: z_mode, AFL_CUSTOM_MUTATOR_ONLY: "1", PRISM_MUTATOR_GADGETS: "all"))
     color "#c084fc"
   end
 
@@ -147,9 +147,9 @@ RubyFuzzer.campaign "cruby-diff-#{campaign_slug}", source_path: campaign_source 
     { id: "#{prefix_a}-1", schedule: "fast",    mode: z_mode, env: { AFL_CUSTOM_MUTATOR_ONLY: "1", PRISM_MUTATOR_PROFILE: "semantic", PRISM_MUTATOR_BANDIT: "ucb1" },     color: "#9333ea" },
     { id: "#{prefix_a}-2", schedule: "explore", mode: z_mode, env: { AFL_CUSTOM_MUTATOR_ONLY: "1", PRISM_MUTATOR_PROFILE: "torture",  PRISM_MUTATOR_BANDIT: "thompson" }, color: "#d946ef" },
     { id: "#{prefix_a}-3", schedule: "coe",     mode: z_mode, env: { AFL_CUSTOM_MUTATOR_ONLY: "1", PRISM_MUTATOR_BANDIT: "exp3" },                                        color: "#e879f9" },
-    { id: "#{prefix_a}-4", schedule: "rare",    mode: z_mode, env: { AFL_CUSTOM_MUTATOR_ONLY: "1", PRISM_MUTATOR_PROFILE: "semantic" },                                   color: "#f0abfc" },
+    { id: "#{prefix_a}-4", schedule: "rare",    mode: z_mode, env: { AFL_CUSTOM_MUTATOR_ONLY: "1", PRISM_MUTATOR_PROFILE: "semantic", PRISM_MUTATOR_GADGETS: "time,iobuffer,objspace" }, color: "#f0abfc" },
     { id: "#{prefix_a}-5", schedule: "fast",    mode: z_mode, env: {},                                                                                                     color: "#7e22ce" },
-    { id: "#{prefix_a}-6", schedule: "quad",    mode: z_mode, env: { AFL_CUSTOM_MUTATOR_ONLY: "1", PRISM_MUTATOR_PROFILE: "semantic", PRISM_MUTATOR_BANDIT: "exp3" },     color: "#a21caf" },
+    { id: "#{prefix_a}-6", schedule: "quad",    mode: z_mode, env: { AFL_CUSTOM_MUTATOR_ONLY: "1", PRISM_MUTATOR_PROFILE: "semantic", PRISM_MUTATOR_BANDIT: "exp3", PRISM_MUTATOR_GADGETS: "transcode,ractor,strscan,zlib" }, color: "#a21caf" },
     { id: "#{prefix_a}-7", schedule: "explore", mode: z_mode, env: { AFL_CUSTOM_MUTATOR_ONLY: "1", PRISM_MUTATOR_PROFILE: "torture",  PRISM_MUTATOR_BANDIT: "ucb1" },     color: "#c026d3" },
     { id: "#{prefix_a}-8", schedule: "coe",     mode: z_mode, env: { AFL_CUSTOM_MUTATOR_ONLY: "1", PRISM_MUTATOR_BANDIT: "thompson" },                                    color: "#86198f" },
     # Group B workers (y_mode — 7 secondary + large = 8 total)
@@ -157,7 +157,7 @@ RubyFuzzer.campaign "cruby-diff-#{campaign_slug}", source_path: campaign_source 
     { id: "#{prefix_b}-#{b_offset + 2}", schedule: "fast",    mode: y_mode, env: { AFL_CUSTOM_MUTATOR_ONLY: "1", PRISM_MUTATOR_PROFILE: "semantic", PRISM_MUTATOR_BANDIT: "ucb1" },     color: "#3b82f6" },
     { id: "#{prefix_b}-#{b_offset + 3}", schedule: "coe",     mode: y_mode, env: { AFL_CUSTOM_MUTATOR_ONLY: "1", PRISM_MUTATOR_PROFILE: "torture",  PRISM_MUTATOR_BANDIT: "thompson" }, color: "#0ea5e9" },
     { id: "#{prefix_b}-#{b_offset + 4}", schedule: "rare",    mode: y_mode, env: {},                                                                                                     color: "#38bdf8" },
-    { id: "#{prefix_b}-#{b_offset + 5}", schedule: "quad",    mode: y_mode, env: { AFL_CUSTOM_MUTATOR_ONLY: "1", PRISM_MUTATOR_PROFILE: "semantic", PRISM_MUTATOR_BANDIT: "exp3" },     color: "#2563eb" },
+    { id: "#{prefix_b}-#{b_offset + 5}", schedule: "quad",    mode: y_mode, env: { AFL_CUSTOM_MUTATOR_ONLY: "1", PRISM_MUTATOR_PROFILE: "semantic", PRISM_MUTATOR_BANDIT: "exp3", PRISM_MUTATOR_GADGETS: "all" }, color: "#2563eb" },
     { id: "#{prefix_b}-#{b_offset + 6}", schedule: "fast",    mode: y_mode, env: { AFL_CUSTOM_MUTATOR_ONLY: "1", PRISM_MUTATOR_PROFILE: "torture",  PRISM_MUTATOR_BANDIT: "ucb1" },     color: "#1d4ed8" },
     { id: "#{prefix_b}-#{b_offset + 7}", schedule: "explore", mode: y_mode, env: { AFL_CUSTOM_MUTATOR_ONLY: "1", PRISM_MUTATOR_BANDIT: "thompson" },                                    color: "#0284c7" }
   ].each do |w|

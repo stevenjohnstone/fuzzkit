@@ -1,24 +1,24 @@
 # fuzzkit
 
-Coverage-guided, structure-aware, and differential fuzzing for **Ruby gems, C extensions, and the Ruby language toolchain**—powered by [AFL++](https://aflplus.plus/) and [Prism](https://github.com/ruby/prism).
+Coverage-guided, structure-aware, and differential fuzzing for **Ruby gems, C extensions, and the Ruby language toolchain**—powered by [LibAFL](https://github.com/AFLplusplus/LibAFL) (`fuzzkit-libafl`), [AFL++](https://aflplus.plus/) LLVM instrumentation, and [Prism](https://github.com/ruby/prism).
 
 > **ELI5:** Unit tests only check inputs anticipated ahead of time. A *fuzzer* feeds a program hundreds of thousands of mutated inputs per second, watches which code paths each input reaches, and keeps the ones that unlock new behavior—until something crashes, hangs, or disagrees with another parser. `fuzzkit` makes that fast for both pure Ruby and C extensions, and turns raw crash piles into deduplicated, minimized bug reports.
 
 ### Track Record
 
-Tested against Ruby's core toolchain and widely deployed gems—during development it uncovered **258 distinct publicly reported bugs (206 fixed)** across 13 projects (often batched into grouped upstream issues to avoid tracker spam), including memory-safety advisories, parser differentials, and UBSan findings. See the full list in **[`bugs/INDEX.md`](bugs/INDEX.md)**.
+Tested against Ruby's core toolchain and widely deployed gems—during development it uncovered **258 distinct publicly reported bugs (209 fixed)** across 13 projects (often batched into grouped upstream issues to avoid tracker spam), including memory-safety advisories, parser differentials, and UBSan findings. See the full list in **[`bugs/INDEX.md`](bugs/INDEX.md)**.
 
 | Target | Distinct Bugs | Fixed / Closed |
 | :--- | ---: | ---: |
 | `ruby/prism` | 141 | 141 |
-| CRuby (`parse.y`, compiler, runtime/JIT) | 35 | 27 |
+| CRuby (`parse.y`, compiler, runtime/JIT) | 35 | 30 |
 | `mruby/mruby` | 26 | 26 |
 | `ruby/psych` | 20 | 2 |
 | `tenderlove/zruby` | 18 | 6 |
 | `rubyzip/rubyzip`, `nokogiri`, `uri`, `json`, `rack`, `ox` | 18 | 4 |
-| **Total Public** | **258** | **200** |
+| **Total Public** | **258** | **209** |
 
-![Live hermetic ruby-fuzzer run on Apple container: runs, stats, and 16-worker AFL++ tmux dashboard](docs/demo.gif)
+![Live hermetic fuzzkit run on Apple container: runs and 16-worker LibAFL SQLite TUI dashboard (overview, diagnostics, and live crash clusters)](docs/demo.gif)
 
 ---
 
@@ -45,8 +45,8 @@ For the full walkthrough—including **real before/after Prism AST instrumentati
 
 ## Highlights
 
-- **Observability & Interactive Reports**: Attach to a live `tmux` fleet dashboard, auto-start the built-in HTTP monitor (`--monitor-port 8080`), record host/VM telemetry (`sys_metrics.jsonl`), and generate a self-contained HTML report with progressive LLVM coverage, worker detail, and Sankey sync-yield graphs.
-- **Declarative DSLs**: Define multi-island, multi-sanitizer topologies in a concise Ruby Campaign DSL (including hybrid `gen` + `bridge` + raw-byte AFL++ sync groups), and turn random fuzzer bytes into valid XML, JSON, HTML/DOM, tar archives, or Ruby programs with `BytecodeVM` and the standalone [`libprismmutator.so`](libprismmutator/README.md) AST mutator.
+- **Observability & Interactive Reports**: Attach directly to the live LibAFL-native SQLite TUI dashboard (`runtime/status.rb`: Page 1 Overview + Page 2 Diagnostics & live `CLUSTERS`, no `tmux`), open the host-side HTTP monitor proxy (`--monitor-port 8080` or `./campaigns/<name>.rb monitor`), query the single SQLite WAL `corpus.db` (`blobs`, `builds`, `entries`, `crashes`, `clusters`, `worker_stats`, `stats_history`), scale across nodes with distributed B2B LLMP (`--peer-broker <host:port>`), record host/VM telemetry (`sys_metrics.jsonl`), and generate a self-contained HTML report with progressive LLVM coverage, worker detail, and Sankey sync-yield graphs.
+- **Declarative DSLs & In-Process C `gen_render` Plugins**: Define multi-sanitizer topologies in a concise Ruby Campaign DSL. All 15 hybrid campaigns load 14 native C `gen_render` shared-library plugins (`lib*_gen.so`, auto-built by `bin/topology.rb build`) inside `fuzzkit-libafl`'s `BytecodePluginMutator` to render XML, JSON, YAML, CBOR, MsgPack, HTTP/1.1, ZIP, TAR, SAML, JWT, GraphQL, Liquid, JMESPath, and DOM inputs at native speed and broadcast them over zero-copy LLMP—alongside the standalone [`libprismmutator.so`](libprismmutator/README.md) AST mutator for Ruby source code.
 - **Automatic Triage, Clustering & Bisection**: `live_triage.rb` continuously deduplicates crashes while a campaign runs; post-run triage replays across sanitizers, minimizes inputs with `afl-tmin` / `halfempty`, clusters root causes using UPGMA over coverage edges and stack frames, and automates `git bisect`.
 - **Native Apple `container` + Hermetic `ext4` Volumes**: Auto-detects **Apple `container`** (`Virtualization.framework`), **Docker**, or **Podman** (with a pluggable adapter contract for custom VMs). Passing `--hermetic` runs inside an isolated per-run `ext4` volume with zero host bind mounts—**33.6× faster** file churn than Docker Desktop bind mounts on Apple Silicon (e.g. **~670k exec/s** on 16-worker `json_hybrid`). See [`docs/container_runtime.md`](docs/container_runtime.md).
 - **Star-Topology Differential Fuzzing**: Compare multiple Ruby implementations against a neutral C oracle (`Ox` / `Nokogiri` / `REXML` vs. `libexpat`; `URI` / `Addressable` vs. `uriparser`; `Net::HTTP` vs. `llhttp`; `Prism` vs. CRuby `parse.y`) with automatic per-parser blame.
@@ -59,11 +59,11 @@ For the full walkthrough—including **real before/after Prism AST instrumentati
 
 ## Quick Start
 
-**Requirements:** **Ruby 3.3+** and a container runtime — on Apple Silicon, just [**Apple `container`**](https://github.com/apple/container) or **Docker** (on Linux, **Docker** or **Podman**). Everything else (AFL++ v5.03c, LLVM 20, prebuilt Ruby `nosan`/`asan`, `halfempty`, `tmux`, and the campaign runtime) ships inside `ghcr.io/stevenjohnstone/fuzzkit` (and CRuby/VM campaigns layer `container/Containerfile.cruby` automatically).
+**Requirements:** **Ruby 3.3+** and a container runtime — on Apple Silicon, just [**Apple `container`**](https://github.com/apple/container) or **Docker** (on Linux, **Docker** or **Podman**). Everything else (`fuzzkit-libafl` prebuilt at `/usr/local/bin/fuzzkit-libafl`, AFL++ LLVM compiler instrumentation `afl-clang-fast`/`afl-clang-lto`, LLVM 20, prebuilt Ruby 4.1.0 `nosan`/`asan`, `halfempty`, and the campaign runtime) ships inside `ghcr.io/stevenjohnstone/fuzzkit` (and CRuby/VM campaigns layer `container/Containerfile.cruby` automatically).
 
 ### Fuzz Your Own Project with `fuzzkit`
 
-Install the gem and run campaigns directly inside your own repository—no clone of `ruby-fuzzer` needed, with the live tmux dashboard, HTTP monitor, automated triage, and HTML/Sankey reports shown above.
+Install the gem and run campaigns directly inside your own repository—no clone of `fuzzkit` needed, with the live LibAFL SQLite TUI dashboard, HTTP monitor, automated triage, and HTML/Sankey reports shown above.
 
 ```bash
 # Install from RubyGems, or build from source:
@@ -112,12 +112,12 @@ Run it with the live HTTP monitor (`http://127.0.0.1:8080`):
 
 ```bash
 fuzzkit campaign fuzz/campaign.rb --duration 10m --detach --monitor-port 8080
-fuzzkit campaign fuzz/campaign.rb attach     # live tmux fleet dashboard
+fuzzkit campaign fuzz/campaign.rb attach     # live LibAFL SQLite TUI dashboard
 fuzzkit campaign fuzz/campaign.rb stats      # exec/s, coverage & crashes
 fuzzkit campaign fuzz/campaign.rb stop       # stops and writes HTML report under .fuzzkit/campaign/report/
 ```
 
-### Or Run the 49 Built-In Ecosystem Campaigns
+### Or Run the 55 Built-In Ecosystem Campaigns
 
 ```bash
 # 1. Clone the repository
@@ -131,7 +131,8 @@ cd fuzzkit
 ./campaigns/prism.rb       run --hermetic --duration 2h --detach   # Prism memory safety & parse.y diff
 
 # 3. Observe and inspect (auto-targets the sole running hermetic run, or pass --run-id ID)
-./campaigns/json_hybrid.rb attach          # attach to live tmux dashboard
+./campaigns/json_hybrid.rb attach          # attach to live LibAFL SQLite TUI dashboard
+./campaigns/json_hybrid.rb monitor         # launch host-side HTTP monitor proxy
 ./campaigns/json_hybrid.rb status          # fleet exec/s, coverage & crash summary
 ./campaigns/json_hybrid.rb inspect -- --samples 1
 ./bin/campaign.rb runs                     # list all hermetic runs (running & stopped)
@@ -152,14 +153,16 @@ Harnesses, seed corpora, and Prism-extracted dictionaries developed locally can 
 
 | Topic | Document | What You'll Find |
 | :--- | :--- | :--- |
+| **Why LibAFL? (Engine & Performance)** | [`docs/performance.md`](docs/performance.md) · [`engine/libafl/README.md`](engine/libafl/README.md) | Empirical benchmarks vs. `afl-fuzz`, dynamic map sizing, `FastCalibrationStage`/`TrimStage`/`CmpLogStage`/`GeneralizationStage`, zero-copy LLMP sync, SQLite WAL `corpus.db`, C `gen_render` plugins, and memory footprint. |
 | **How It Works (Obstacle Course)** | [`docs/obstacle_course.md`](docs/obstacle_course.md) | Real before/after Prism AST instrumentation, autodict + CmpLog, IJON comment directives, and how Ruby + C extensions share one AFL++ bitmap. |
 | **Fuzzing Your Own Ruby Code** | [`gems/fuzzkit/README.md`](gems/fuzzkit/README.md) | Campaign quick start, `FuzzKit.instrument`, `FuzzKit.source` (local/gem/git), `DataProvider`, `BytecodeVM`, C-ext SanitizerCoverage, and CLI reference (`init`, `campaign`, `fuzz`, `run`, `triage`, `tmin`, `status`, `cov`). |
-| **Campaign Catalog** | [`docs/campaigns.md`](docs/campaigns.md) | 49 built-in campaigns across Prism, CRuby, mruby, ZRuby, Ruby stdlib (`URI`, `Net::HTTP`, `Date`, `JSON`, `Psych`, `OpenSSL`, `RubyGems`), and C-extension gems. |
+| **Campaign Catalog** | [`docs/campaigns.md`](docs/campaigns.md) | 55 built-in campaigns across Prism, CRuby, mruby, ZRuby, Ruby stdlib (`URI`, `Net::HTTP`, `Date`, `JSON`, `Psych`, `OpenSSL`, `RubyGems`), and C-extension gems. |
+| **Distributed Multi-Node Campaigns** | [`docs/distributed_campaigns.md`](docs/distributed_campaigns.md) | Broker-to-broker LLMP sync (`--peer-broker <host:port>` / `llmp_bind_public`), SQLite WAL federation, and cross-arch fleets. |
 | **Container & VM Runtimes** | [`docs/container_runtime.md`](docs/container_runtime.md) | Auto-detection (Apple `container` → `docker`), `podman`, hermetic `ext4` volumes, bind-mount vs. `ext4` benchmarks, and the custom adapter contract. |
 | **Framework Architecture** | [`docs/architecture.md`](docs/architecture.md) | Ruby Campaign DSL, `Shapes` registry, manifest-driven `report/coverage.rb`, sandboxed runtimes, and multi-island topologies ([`examples/`](examples/README.md)). |
 | **Triage, Clustering & Bisection** | [`triage/triage.md`](triage/triage.md) · [`triage/clustering.md`](triage/clustering.md) · [`docs/fuzz_triage_cheatsheet.md`](docs/fuzz_triage_cheatsheet.md) | Signature deduplication, `afl-tmin`/`halfempty` minimization, UPGMA root-cause clustering, fast C99 batch `verify`, `explain`, and automated `git bisect`. |
 | **Embedded `:ruby_afl` Architecture** | [`docs/ruby_afl.md`](docs/ruby_afl.md) | Full-stack CRuby + dynamically loaded gem `.so`s + `oracles/*` (`expat`, `llhttp`, `uriparser`) with ASan/UBSan, CmpLog, and IJON. |
-| **XML Differential Fuzzing** | [`docs/xml_differential_fuzzing.md`](docs/xml_differential_fuzzing.md) | Star-topology differential fuzzing (`Ox`, `Nokogiri`, `REXML` vs. neutral `libexpat` oracle), round-trip DOM checking, and hybrid `bridge` islands. |
+| **XML Differential Fuzzing** | [`docs/xml_differential_fuzzing.md`](docs/xml_differential_fuzzing.md) | Star-topology differential fuzzing (`Ox`, `Nokogiri`, `REXML` vs. neutral `libexpat` oracle), round-trip DOM checking, and hybrid C `gen_render` plugins over LLMP. |
 | **Prism vs. `parse.y` Diffing** | [`docs/differential_fuzzing.md`](docs/differential_fuzzing.md) | Parser differential subtleties, `ISeq#disasm` & ZJIT HIR equivalence, `bin/paren.rb`, and `known_issues.yml`. |
 | **Prism AST Mutator** | [`libprismmutator/README.md`](libprismmutator/README.md) | Building and using `libprismmutator.so` standalone with AFL++ (raw Ruby and 4-byte header modes). |
 | **OSS-Fuzz Onboarding** | [`docs/oss_fuzz.md`](docs/oss_fuzz.md) · [`oss-fuzz/templates/ruby_gem/`](oss-fuzz/templates/ruby_gem/) | 3-stage graduation path from local harness & corpus to `google/oss-fuzz`, plus reusable gem template. |

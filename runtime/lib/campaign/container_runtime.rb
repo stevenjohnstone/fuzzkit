@@ -304,6 +304,29 @@ module RubyFuzzer
         false
       end
 
+      def container_ip(name)
+        if (adapter = custom_adapter) && adapter.respond_to?(:container_ip)
+          return adapter.container_ip(name)
+        end
+
+        if apple_container?
+          out, _err, st = Open3.capture3(binary, "ls", "--format", "json")
+          return nil unless st.success?
+
+          entry = parse_apple_containers(out).find { |c| c["name"] == name }
+          ip = entry && entry["ip"].to_s.strip
+          ip && !ip.empty? ? ip : nil
+        else
+          out, _err, st = Open3.capture3(binary, "inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", name)
+          return nil unless st.success?
+
+          ip = out.strip
+          ip.empty? ? nil : ip
+        end
+      rescue Errno::ENOENT
+        nil
+      end
+
       def list_containers
         if (adapter = custom_adapter)
           return adapter.list_containers
@@ -338,11 +361,17 @@ module RubyFuzzer
           name = (c["id"] || cfg["id"]).to_s
           next if name.empty?
 
+          ip = st.dig("networks", 0, "ipv4Address") ||
+               c.dig("networks", 0, "address") ||
+               c.dig("networks", 0, "ipv4Address")
+          ip = ip.to_s.split("/").first.to_s.strip
+
           entry = {
             "name" => name,
             "status" => (st["state"] || c["status"]).to_s,
             "running_for" => st["startedDate"].to_s
           }
+          entry["ip"] = ip unless ip.empty?
           attach_campaign_labels!(entry, labels)
           entry
         end

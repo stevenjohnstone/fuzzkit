@@ -2,6 +2,7 @@
 
 require_relative "helpers"
 require_relative "charts"
+require_relative "stats_provider"
 require_relative "../../runtime/common"
 
 module RubyFuzzerReport
@@ -442,8 +443,13 @@ module RubyFuzzerReport
       [peer_sync_by_name, sync_rows, peer_import_stats]
     end
 
-    # Ingests AFL++ fuzzer_stats, plot_data, queue origins, and peer sync snapshots for a fleet.
+    # Loads fleet statistics from LibAFL's SQLite corpus.db via StatsProvider.
     def ingest_fuzzers(afl_dir, topo_ctx: nil)
+      StatsProvider.load(afl_dir, topo_ctx: topo_ctx)
+    end
+
+    # Ingests AFL++ fuzzer_stats, plot_data, queue origins, and peer sync snapshots for a fleet.
+    def ingest_afl_fuzzers(afl_dir, topo_ctx: nil)
       raise InputError, "AFL directory not found: #{afl_dir}" unless Dir.exist?(afl_dir)
 
       fuzzer_dir_by_name = discover_fuzzer_dirs(afl_dir, topo_ctx: topo_ctx)

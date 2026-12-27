@@ -2,7 +2,7 @@
 
 Differential fuzzing compares two implementations of the same specification on identical inputs and flags disagreements. In theory, comparing [Prism](https://github.com/ruby/prism) against CRuby's legacy `parse.y` is an ideal oracle: Ruby's grammar is notoriously context-sensitive, and any disagreement points to a potential bug.
 
-In practice, building a high-throughput, low-noise differential fuzzer for Ruby parsers runs into a set of deep technical challenges. This document explains those challenges—most of which AFL++ actively exploits—and how `ruby-fuzzer` mitigates each one across [`harnesses/prism/diff.c`](../harnesses/prism/diff.c), [`harnesses/prism/diff/`](../harnesses/prism/diff/), and [`triage/`](../triage/).
+In practice, building a high-throughput, low-noise differential fuzzer for Ruby parsers runs into a set of deep technical challenges. This document explains those challenges—most of which `fuzzkit-libafl` actively exploits—and how `fuzzkit` mitigates each one across [`harnesses/prism/diff.c`](../harnesses/prism/diff.c), [`harnesses/prism/diff/`](../harnesses/prism/diff/), and [`triage/`](../triage/).
 
 ---
 
@@ -29,7 +29,7 @@ Prism is designed to serve the entire Ruby ecosystem—LSPs, linters, formatters
 | `a = *%i[o], *b` | Keeps `SPLAT` node around `*%i[o]` | Unfolds static `%i[o]` inline | Identical (`iseq=match`) |
 | `/#{begin; "" end}/` | Keeps `DREGX` | Folds to static `REGX` | Identical (`iseq=match`) |
 
-Without filtering, these benign representation differences flood `crashes/` with false positives that look like bugs to anyone inspecting raw AFL++ output.
+Without filtering, these benign representation differences flood `corpus.db` `crashes` with false positives that look like bugs to anyone inspecting raw fuzzer output.
 
 **Mitigation**:
 - Common normalizations live on the fast path in `prism_walker.c` / `cruby_walker.c` so they never slow down the hot loop.
@@ -45,7 +45,7 @@ Prism validates syntax, encodings, jump targets (`break`/`next`/`redo`/`retry`/`
 - `RubyVM::AbstractSyntaxTree.parse` runs only `parse.y` and skips `compile.c` checks entirely.
 - Even when `compile.c` runs (`InstructionSequence.compile_parsey`), `compile.c` **dead-code-eliminates** unused subexpressions in `defined?(...)`, `if false` / `if nil`, and void-context statements (`/#{"*"}/; []`).
 - Consequently, `defined? /#{"*"}/` or `/#{"\xcd"}/; []` is accepted as `Syntax OK` by `parse.y` + `compile.c` (while static `defined? /\xcd/` is rejected by `parse.y`!), whereas Prism rejects both consistently at parse time. `defined?` effectively acts as a permanent parser-fingerprinting oracle.
-- AFL++ is extraordinarily effective at discovering this boundary: within seconds of startup, it wraps invalid regexps or jumps in `defined?(...)`, `if nil`, or trailing `\n[]` to smuggle them past `compile.c`.
+- `fuzzkit-libafl` is extraordinarily effective at discovering this boundary: within seconds of startup, it wraps invalid regexps or jumps in `defined?(...)`, `if nil`, or trailing `\n[]` to smuggle them past `compile.c`.
 
 **Mitigation**:
 - On `!prism_ok && cruby_ok`, [`diff.c`](../harnesses/prism/diff.c) runs `diff_run_cruby_compile()` (`InstructionSequence.compile`) on the slow path so non-void `compile.c` rejections match Prism with zero blind spots.
@@ -97,7 +97,7 @@ Even when two compilations emit the **exact same YARV instructions**, `ISeq#disa
   ```
 - Individual instructions carry trailing source line numbers `( 1)` and trace flags `[Li]` / `[Cr]`.
 
-AFL++ routinely discovers that prepending a single leading `\n` or wrapping an expression in `"" rescue ...` shifts `:1` to `:2` or `(1,0)` to `(1,2)` and defeats naive string equality.
+`fuzzkit-libafl` routinely discovers that prepending a single leading `\n` or wrapping an expression in `"" rescue ...` shifts `:1` to `:2` or `(1,0)` to `(1,2)` and defeats naive string equality.
 
 **Mitigation**: `diff_normalize_disasm()` in [`harnesses/prism/diff/cruby_vm.c`](../harnesses/prism/diff/cruby_vm.c) strips `:LINE (r1,c1)-(r2,c2)` from both top-level (`== disasm: `) and arbitrarily nested (`| == disasm: `) ISeq headers, as well as trailing `( N)` line numbers and `[Li]`/`[Cr]` trace tags on instruction lines, before comparing disassembly.
 
@@ -124,9 +124,9 @@ Ruby supports ~100 source encodings (`Windows-31J`, `IBM737`, `ISO-8859-*`, `UTF
 
 ---
 
-## 8. Embedding CRuby Inside an AFL++ Persistent Loop
+## 8. Embedding CRuby Inside an AFL++ Persistent-Mode Loop
 
-Running `parse.y` (and slow-path `InstructionSequence` compilers) inside AFL++ persistent mode at tens of thousands of execs/s requires careful VM hygiene ([`harnesses/prism/diff/cruby_vm.c`](../harnesses/prism/diff/cruby_vm.c)):
+Running `parse.y` (and slow-path `InstructionSequence` compilers) inside AFL++ persistent mode (`__AFL_LOOP`, driven by `fuzzkit-libafl`) at tens of thousands of execs/s requires careful VM hygiene ([`harnesses/prism/diff/cruby_vm.c`](../harnesses/prism/diff/cruby_vm.c)):
 
 - Boot `ruby_setup()` and `ruby_options("--disable=gems", "--parser=parse.y", "-e", "")` **once** in the parent before `__AFL_INIT()` so every forked worker inherits a warm VM with pre-resolved `VALUE`s and `ID`s.
 - Stop CRuby's background timer thread (`rb_thread_stop_timer_thread()`) so it doesn't interfere with forkserver children.

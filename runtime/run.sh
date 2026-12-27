@@ -56,6 +56,10 @@ cleanup() {
     local reason=${1:-EXIT}
     trap '' TERM INT
     trap - EXIT
+    if [ -n "${LIBAFL_PID:-}" ]; then
+        kill -TERM "$LIBAFL_PID" 2>/dev/null || true
+        wait "$LIBAFL_PID" 2>/dev/null || true
+    fi
     if [ -n "${MONITOR_PID:-}" ]; then
         kill "$MONITOR_PID" 2>/dev/null || true
     fi
@@ -144,11 +148,6 @@ if [ -f "$SNAPSHOT_DIR/bin/topology.rb" ]; then
     TOPOLOGY_RB="$SNAPSHOT_DIR/bin/topology.rb"
 fi
 
-export AFL_AUTORESUME=1
-export AFL_FUZZER_STATS_UPDATE_INTERVAL=1
-export AFL_FUZZER_LOOPCOUNT=10000
-export AFL_SYNC_TIME="${AFL_SYNC_TIME:-5}"
-
 # --- Trap Signals ---
 # Trap SIGINT (Ctrl+C) and SIGTERM (docker stop)
 trap 'cleanup TERM' TERM
@@ -168,50 +167,33 @@ LIVE_TRIAGE_MINIMIZE="$(ruby -rjson -e 'lt = JSON.parse(File.read(ARGV[0]))["liv
 
 mapfile -t WORKER_NAMES < <(ruby -rjson -e 'JSON.parse(File.read(ARGV[0])).fetch("workers").each { |w| puts w.fetch("id") }' "$LAUNCH_JSON")
 wait "$!" || exit $?
-mapfile -t WORKER_CMDS < <(ruby -rjson -e 'JSON.parse(File.read(ARGV[0])).fetch("workers").each { |w| puts w.fetch("cmd") }' "$LAUNCH_JSON")
-wait "$!" || exit $?
-rm -f "$LAUNCH_JSON"
 
 if (( ${#WORKER_NAMES[@]} == 0 )); then
     echo "run.sh: topology produced zero active workers" >&2
     exit 1
 fi
 
-echo "Starting tmux session with ${#WORKER_NAMES[@]} fuzzer workers..."
-
-if [ -n "${TERM:-}" ]; then
-    export TERM="xterm-256color"
+LIBAFL_BIN="${FUZZ_LIBAFL_BIN:-}"
+if [ -z "$LIBAFL_BIN" ] || [ ! -x "$LIBAFL_BIN" ]; then
+    for cand in \
+        "/cache/libafl-target/release/fuzzkit-libafl" \
+        "$BIN_DIR/fuzzkit-libafl" \
+        "$BUILD_DIR/fuzzkit-libafl" \
+        "./engine/libafl/target/release/fuzzkit-libafl" \
+        "/usr/local/bin/fuzzkit-libafl"; do
+        if [ -x "$cand" ]; then
+            LIBAFL_BIN="$cand"
+            break
+        fi
+    done
+fi
+if [ -z "$LIBAFL_BIN" ] || [ ! -x "$LIBAFL_BIN" ]; then
+    echo "Building fuzzkit-libafl..."
+    export PATH="/usr/local/cargo/bin:$PATH"
+    (cd ./engine/libafl && cargo build --release) || exit 1
+    LIBAFL_BIN="./engine/libafl/target/release/fuzzkit-libafl"
 fi
 
-rm -f /tmp/.fuzzer.tmux.ready
-
-# Window 0: Fleet status dashboard
-printf -v dash_cmd 'ruby %q %q' "$STATUS_RB" "$PRIMARY_AFL_DIR"
-for w in "${WORKER_NAMES[@]}"; do
-    printf -v w_q ' %q' "$w"
-    dash_cmd+="$w_q"
-done
-tmux -2 new-session -d -s "$SESSION" -n "dashboard" "$dash_cmd"
-tmux set-option -g default-terminal "tmux-256color"
-tmux set-option -g remain-on-exit on
-
-# Windows 1..N: One window per worker declared by topology.json
-for (( i = 0; i < ${#WORKER_NAMES[@]}; i++ )); do
-    wname="${WORKER_NAMES[$i]}"
-    wcmd="${WORKER_CMDS[$i]}"
-    wlog="$WORKER_LOGS_DIR/$wname.log"
-    printf '# [%s] worker=%s cmd=%s\n' "$(date -u +%FT%TZ)" "$wname" "$wcmd" > "$wlog"
-    pane_id=$(tmux new-window -P -F '#{pane_id}' -d -t "$SESSION" -n "$wname" "$wcmd") || exit $?
-    printf -v wlog_q '%q' "$wlog"
-    if ! tmux pipe-pane -o -t "$pane_id" "cat >> $wlog_q"; then
-        tmux capture-pane -p -J -t "$pane_id" >> "$wlog" 2>/dev/null || true
-        echo "Error: Worker '$wname' exited immediately during startup:" >&2
-        tail -n 30 "$wlog" >&2 || true
-        exit 1
-    fi
-done
-
-tmux select-window -t "$SESSION:0"
 mkdir -p "$FUZZ_DIR/report"
 ruby ./runtime/sys_sampler.rb \
     --output "$FUZZ_DIR/report/sys_metrics.jsonl" \
@@ -234,25 +216,14 @@ if [ -n "${FUZZ_MONITOR_PORT:-}" ] && [ -f "./bin/monitor.rb" ]; then
     ruby ./bin/monitor.rb "$FUZZ_DIR" --host 0.0.0.0 --port "$FUZZ_MONITOR_PORT" >"$LOGS_DIR/monitor.log" 2>&1 &
     MONITOR_PID=$!
 fi
-kill_sh_sh="'${KILL_SH//\'/\'\\\'\'}'"
-kill_cmd="bash $kill_sh_sh"
-kill_cmd="${kill_cmd//\\/\\\\}"
-kill_cmd="${kill_cmd//\"/\\\"}"
-tmux bind-key -n C-c confirm-before -p "Stop all fuzzers and exit? (y/n) [Tip: press Ctrl+B then d to detach]" "run-shell \"$kill_cmd\""
+
+echo "Starting fuzzkit-libafl with ${#WORKER_NAMES[@]} workers (db=$FUZZ_DIR/corpus.db)..."
+"$LIBAFL_BIN" run \
+    --plan "$LAUNCH_JSON" \
+    --db "$FUZZ_DIR/corpus.db" \
+    --bin-dir "$BIN_DIR" \
+    --stdout-log "$LOGS_DIR/libafl.log" &
+LIBAFL_PID=$!
 : > /tmp/.fuzzer.tmux.ready
-
-echo "Fuzzers started."
-
-if [ -t 0 ] && [ -t 1 ] && [ -z "${FUZZ_DAEMON:-}" ]; then
-    echo "Attaching to dashboard (Window 0)."
-    tmux -2 attach-session -t "$SESSION"
-else
-    echo "Running in daemon mode. Attach with: docker exec -it \${CONTAINER} tmux -2 attach-session -t $SESSION"
-fi
-
-while tmux has-session -t "$SESSION" 2>/dev/null; do
-    sleep 1 &
-    wait $!
-done
-
+wait "$LIBAFL_PID" || true
 exit 0

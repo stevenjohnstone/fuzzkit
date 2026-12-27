@@ -88,7 +88,8 @@ module RubyFuzzer
     end
 
     def attach_command_string(ctx)
-      "#{ContainerRuntime.binary} exec -it #{Shellwords.escape(ctx[:container_name])} tmux -2 attach-session -t fuzzer"
+      guest_afl = guest_path_for(ctx[:ws][:afl_dir], ctx, ws_key: "dir")
+      "#{ContainerRuntime.binary} exec -it #{Shellwords.escape(ctx[:container_name])} ruby /ruby-fuzzer/runtime/status.rb #{Shellwords.escape(guest_afl)}"
     end
 
     def status_command_string(ctx)
@@ -142,7 +143,7 @@ module RubyFuzzer
 
     def ensure_tmux_session!(ctx, abort_if: nil)
       cname = ctx[:container_name]
-      print "Starting fuzzing fleet tmux session in '#{cname}'... "
+      print "Starting fuzzing fleet in '#{cname}'... "
       $stdout.flush
       ready = if abort_if
                 wait_for_tmux_session!(cname, abort_if: abort_if)
@@ -164,9 +165,9 @@ module RubyFuzzer
         tail_msg = "\n#{tail}\nFull log: #{run_log}" unless tail.empty?
       end
       msg = if still_running
-              "Timed out after #{start_timeout_seconds}s waiting for container '#{cname}' to start tmux session 'fuzzer' (container is still running)#{tail_msg}"
+              "Timed out after #{start_timeout_seconds}s waiting for container '#{cname}' to start fuzzkit-libafl (container is still running)#{tail_msg}"
             else
-              "Container '#{cname}' exited before starting tmux session 'fuzzer'#{tail_msg}"
+              "Container '#{cname}' exited before starting fuzzkit-libafl#{tail_msg}"
             end
       raise CampaignError, msg
     end
@@ -205,7 +206,8 @@ module RubyFuzzer
         ready = ensure_tmux_session!(ctx, abort_if: -> { interrupted })
         if ready && !interrupted
           puts "ready."
-          system(*ContainerRuntime.exec_cmd(cname, ["tmux", "-2", "attach-session", "-t", "fuzzer"], interactive: true, tty: true))
+          guest_afl = guest_path_for(ctx[:ws][:afl_dir], ctx, ws_key: "dir")
+          system(*ContainerRuntime.exec_cmd(cname, ["ruby", "/ruby-fuzzer/runtime/status.rb", guest_afl], interactive: true, tty: true))
         end
       ensure
         Signal.trap("INT", prev_int || "DEFAULT")
@@ -557,29 +559,52 @@ module RubyFuzzer
       sync_dirs = [ws[:afl_dir]] if sync_dirs.empty?
 
       workers = []
-      sync_dirs.uniq.each do |sdir|
-        next unless File.directory?(sdir)
-
-        Dir.glob(File.join(sdir, "*", "fuzzer_stats")).sort.each do |st_file|
-          kv = {}
-          File.foreach(st_file, encoding: "UTF-8", invalid: :replace) do |ln|
-            k, v = ln.split(":", 2)
-            kv[k.strip] = v.strip if k && v
+      if File.file?(File.join(ws[:fuzz_dir].to_s, "corpus.db"))
+        begin
+          require_relative "../../../report/lib/stats_ingest"
+          loaded = RubyFuzzerReport::StatsProvider.load(ws[:fuzz_dir])
+          (loaded[:fuzzers] || []).each do |info|
+            kv = info[:stats] || {}
+            workers << {
+              "id" => info[:name],
+              "execs_done" => kv["execs_done"].to_i,
+              "execs_per_sec" => kv["execs_per_sec"].to_f,
+              "corpus_count" => kv["corpus_count"].to_i,
+              "saved_crashes" => kv["saved_crashes"].to_i,
+              "saved_hangs" => kv["saved_hangs"].to_i,
+              "run_time_sec" => kv["run_time"].to_i
+            }
           end
-          wdir = File.dirname(st_file)
-          crashes_dir = File.join(wdir, "crashes")
-          hangs_dir = File.join(wdir, "hangs")
-          active_crashes = Dir.exist?(crashes_dir) ? Dir.children(crashes_dir).count { |f| f.start_with?("id:") } : kv["saved_crashes"].to_i
-          active_hangs = Dir.exist?(hangs_dir) ? Dir.children(hangs_dir).count { |f| f.start_with?("id:") } : kv["saved_hangs"].to_i
-          workers << {
-            "id" => File.basename(wdir),
-            "execs_done" => kv["execs_done"].to_i,
-            "execs_per_sec" => kv["execs_per_sec"].to_f,
-            "corpus_count" => kv["corpus_count"].to_i,
-            "saved_crashes" => active_crashes,
-            "saved_hangs" => active_hangs,
-            "run_time_sec" => kv["run_time"].to_i
-          }
+        rescue StandardError
+          workers = []
+        end
+      end
+
+      if workers.empty?
+        sync_dirs.uniq.each do |sdir|
+          next unless File.directory?(sdir)
+
+          Dir.glob(File.join(sdir, "*", "fuzzer_stats")).sort.each do |st_file|
+            kv = {}
+            File.foreach(st_file, encoding: "UTF-8", invalid: :replace) do |ln|
+              k, v = ln.split(":", 2)
+              kv[k.strip] = v.strip if k && v
+            end
+            wdir = File.dirname(st_file)
+            crashes_dir = File.join(wdir, "crashes")
+            hangs_dir = File.join(wdir, "hangs")
+            active_crashes = Dir.exist?(crashes_dir) ? Dir.children(crashes_dir).count { |f| f.start_with?("id:") } : kv["saved_crashes"].to_i
+            active_hangs = Dir.exist?(hangs_dir) ? Dir.children(hangs_dir).count { |f| f.start_with?("id:") } : kv["saved_hangs"].to_i
+            workers << {
+              "id" => File.basename(wdir),
+              "execs_done" => kv["execs_done"].to_i,
+              "execs_per_sec" => kv["execs_per_sec"].to_f,
+              "corpus_count" => kv["corpus_count"].to_i,
+              "saved_crashes" => active_crashes,
+              "saved_hangs" => active_hangs,
+              "run_time_sec" => kv["run_time"].to_i
+            }
+          end
         end
       end
 
@@ -711,7 +736,7 @@ module RubyFuzzer
       if fl["worker_stats_found"] > 0
         puts "Fuzzing     : #{fl['worker_stats_found']} workers | #{fl['total_execs']} execs (#{fl['total_execs_per_sec']}/s) | max corpus #{fl['max_corpus_count']} | crashes #{fl['saved_crashes']} | hangs #{fl['saved_hangs']} | max runtime #{fl['max_run_time_sec']}s"
       else
-        puts "Fuzzing     : no fuzzer_stats found yet"
+        puts "Fuzzing     : no worker stats found yet"
       end
       if (tr = stats["triage"])
         puts "Triage      : #{tr['bucket_count'] || 0} buckets, #{tr['cluster_count'] || 0} clusters (#{tr['total_occurrences'] || 0} occurrences)"

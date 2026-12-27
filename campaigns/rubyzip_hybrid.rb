@@ -7,13 +7,13 @@
 #   AES/ZipCrypto decryption) with a sandboxed in-memory Python `zipfile`
 #   differential oracle and per-worker memory cap (`mem_limit 1024`).
 #
-#   Two cooperating AFL++ sync groups (FrameShift ON for binary ZIP offsets):
-#     1. `gen` (4 workers): `ZipGen` BytecodeVM synthesizing length- & CRC32-
-#        accurate ZIPs (0..5 entries) with traversal/symlink names, AES/ZipCrypto,
-#        extra fields, spoofed sizes, and LFH-vs-CD mismatches.
-#     2. `gen-bridge` (1 bridge worker): exports generated ZIPs into `gen-exported/`.
-#     3. `afl` (8 workers): raw-byte `fast` + `cmplog` + `ijon` workers ingesting
-#        exported ZIPs via `-F` foreign sync and hammering binary framing & sizes.
+#   Single LibAFL LLMP sync group:
+#     1. `gen-*` (4 workers): LibAFL `BytecodePluginMutator` workers mutating
+#        `BytecodeMeta` in Rust, rendering length- & CRC32-accurate ZIPs via
+#        dlopen'd `libzip_gen.so` (`gen_render`), executing `fuzz.rubyzip.*`
+#        directly, and broadcasting rendered ZIPs + `BytecodeMeta` over LLMP.
+#     2. `zip-*` (8 workers): raw-byte `fast` + `cmplog` + `ijon` workers
+#        ingesting LLMP-broadcast ZIPs and hammering binary framing & sizes.
 #
 # Usage:
 #   ./campaigns/rubyzip_hybrid.rb validate
@@ -38,22 +38,16 @@ end
 ruby_dir = non_empty_env.call("RUBY_DIR")
 rubyzip_dir = non_empty_env.call("RUBYZIP_DIR") || "tmp/gems/rubyzip"
 base64_dir = non_empty_env.call("BASE64_DIR") || "tmp/gems/base64"
-max_gen_input = Integer(non_empty_env.call("FUZZ_GEN_MAX_INPUT_SIZE") || "256")
 max_raw_input = Integer(non_empty_env.call("FUZZ_MAX_INPUT_SIZE") || "4096")
 
-base_env = {
+raw_env = {
   FUZZ_RUBY_LOOP: non_empty_env.call("FUZZ_RUBY_LOOP") || "1000",
   FUZZ_RUBY_CHECK_EXCEPTIONS: non_empty_env.call("FUZZ_RUBY_CHECK_EXCEPTIONS") || "1",
+  FUZZ_RUBY_MAX_INPUT_SIZE: max_raw_input.to_s,
   FUZZ_RUBYZIP_CHECK_PY: non_empty_env.call("FUZZ_RUBYZIP_CHECK_PY") || "0",
   AFL_FAST_CAL: non_empty_env.call("AFL_FAST_CAL") || "1",
   AFL_SYNC_TIME: non_empty_env.call("AFL_SYNC_TIME") || "30"
 }
-
-gen_env = base_env.merge(
-  FUZZ_RUBY_NO_AUTODICT: non_empty_env.call("FUZZ_RUBY_NO_AUTODICT") || "1",
-  FUZZ_RUBY_MAX_INPUT_SIZE: max_gen_input.to_s
-)
-raw_env = base_env.merge(FUZZ_RUBY_MAX_INPUT_SIZE: max_raw_input.to_s)
 
 RUBYZIP_BASE_OPTS = {
   shape: :ruby_afl,
@@ -69,15 +63,6 @@ RUBYZIP_INSTRUMENT = [
 RUBYZIP_RAW_OPTS = RUBYZIP_BASE_OPTS.merge(
   harness: "harnesses/rubyzip/harness.rb",
   instrument_ruby: RUBYZIP_INSTRUMENT
-).freeze
-
-RUBYZIP_GEN_OPTS = RUBYZIP_BASE_OPTS.merge(
-  harness: "harnesses/rubyzip_gen/harness.rb",
-  input_formatter: "harnesses/rubyzip_gen/input_formatter.rb",
-  instrument_ruby: [
-    "harnesses/rubyzip_gen/zip_gen.rb",
-    "harnesses/rubyzip/harness.rb:rubyzip_raw"
-  ] + RUBYZIP_INSTRUMENT
 ).freeze
 
 RubyFuzzer.campaign "rubyzip_hybrid" do
@@ -103,12 +88,6 @@ ruby :cruby,
              check: "lib/base64.rb",
              dir: base64_dir
 
-  corpus_generator :corpus_rubyzip_gen,
-                   source: :cruby,
-                   script: "harnesses/rubyzip_gen/gen_seeds.rb",
-                   dir: "corpus-rubyzip-gen",
-                   max_input_size: max_gen_input
-
   corpus_generator :corpus_rubyzip_raw,
                    source: :cruby,
                    script: "harnesses/rubyzip/gen_seeds.rb",
@@ -120,62 +99,43 @@ ruby :cruby,
   fuzzer "fuzz.rubyzip.cmplog", **RUBYZIP_RAW_OPTS, vm_check: false, ijon: false, cmp: true,  sanitizers: [], afl: :cmplog
   fuzzer "fuzz.rubyzip.ijon",   **RUBYZIP_RAW_OPTS, vm_check: false, ijon: true,  cmp: true,  sanitizers: [], afl: :pcguard
 
-  # Bytecode-VM generator fuzzers
-  fuzzer "fuzz.rubyzip_gen.fast",   **RUBYZIP_GEN_OPTS, vm_check: false, ijon: false, cmp: false, sanitizers: [], afl: :pcguard
-  fuzzer "fuzz.rubyzip_gen.cmplog", **RUBYZIP_GEN_OPTS, vm_check: false, ijon: false, cmp: true,  sanitizers: [], afl: :cmplog
-  fuzzer "fuzz.rubyzip_gen.ijon",   **RUBYZIP_GEN_OPTS, vm_check: false, ijon: true,  cmp: true,  sanitizers: [], afl: :pcguard
-
-  sync_group "gen", dir: "afl-gen"
   sync_group "afl", dir: "afl", primary: true
 
-  bridge :rubyzip_gen_bridge,
-         from: "gen",
-         generator: "harnesses/rubyzip_gen/zip_gen.rb",
-         source: :cruby,
-         fuzzer: "fuzz.rubyzip_gen.fast",
-         seeds_dir: "tmp/fuzz-rubyzip-hybrid/gen-exported",
-         worker_id: :"gen-bridge",
-         max_input_size: max_raw_input,
-         prefix: "zip",
-         color: "#c084fc"
-
-  # 4 BytecodeVM ZIP generator workers (FrameShift ON, 1 GiB worker cap)
+  # 4 LibAFL BytecodePluginMutator workers rendering ZIPs via libzip_gen.so (1 GiB worker cap)
   [
-    { id: :"gen-main",  fuzzer: "fuzz.rubyzip_gen.fast", role: :main, cmplog: "fuzz.rubyzip_gen.cmplog", schedule: "explore", afl_flags: [],          color: "#60a5fa" },
-    { id: :"gen-fast",  fuzzer: "fuzz.rubyzip_gen.fast", role: nil,   cmplog: nil,                       schedule: "fast",    afl_flags: [],          color: "#93c5fd" },
-    { id: :"gen-havoc", fuzzer: "fuzz.rubyzip_gen.fast", role: nil,   cmplog: nil,                       schedule: "coe",     afl_flags: ["-L", "0"], color: "#bfdbfe" },
-    { id: :"gen-ijon",  fuzzer: "fuzz.rubyzip_gen.ijon", role: nil,   cmplog: nil,                       schedule: "explore", afl_flags: [],          color: "#f59e0b" }
+    { id: :"gen-main",  fuzzer: "fuzz.rubyzip.fast", role: nil, schedule: "explore", only: "1", color: "#60a5fa" },
+    { id: :"gen-fast",  fuzzer: "fuzz.rubyzip.fast", role: nil, schedule: "fast",    only: "1", color: "#93c5fd" },
+    { id: :"gen-havoc", fuzzer: "fuzz.rubyzip.fast", role: nil, schedule: "coe",     only: "0", color: "#bfdbfe" },
+    { id: :"gen-ijon",  fuzzer: "fuzz.rubyzip.ijon", role: nil, schedule: "explore", only: "1", color: "#f59e0b" }
   ].each do |w|
-    worker w[:id], fuzzer: w[:fuzzer], sync_group: "gen", afl_role: w[:role] do
-      cmplog w[:cmplog] if w[:cmplog]
+    worker w[:id], fuzzer: w[:fuzzer], sync_group: "afl", afl_role: w[:role] do
       schedule w[:schedule]
-      seeds from: :corpus_rubyzip_gen, filter: :self_pass, cache_key: "#{w[:fuzzer]}_pass"
-      dict :none
-      max_input_size max_gen_input
-      afl_flags(*w[:afl_flags]) unless w[:afl_flags].empty?
+      seeds from: :corpus_rubyzip_raw, filter: :self_pass, cache_key: "#{w[:fuzzer]}_pass"
+      dict "harnesses/rubyzip/zip.dict"
+      gen_plugin "libzip_gen.so"
+      max_input_size max_raw_input
       mem_limit 1024
-      env(**gen_env)
+      env(**raw_env, AFL_CUSTOM_MUTATOR_ONLY: w[:only])
       color w[:color]
     end
   end
 
-  # 8 raw-byte ZIP workers (FrameShift ON, 1 GiB worker cap)
+  # 8 raw-byte ZIP workers (1 GiB worker cap)
   [
-    { id: :"zip-main",   fuzzer: "fuzz.rubyzip.fast", role: :main, cmplog: "fuzz.rubyzip.cmplog", foreign: true,  schedule: "explore", afl_flags: [],          color: "#38bdf8" },
-    { id: :"zip-fast-1", fuzzer: "fuzz.rubyzip.fast", role: nil,   cmplog: nil,                   foreign: false, schedule: "fast",    afl_flags: [],          color: "#7dd3fc" },
-    { id: :"zip-fast-2", fuzzer: "fuzz.rubyzip.fast", role: nil,   cmplog: nil,                   foreign: false, schedule: "coe",     afl_flags: ["-L", "0"], color: "#0ea5e9" },
-    { id: :"zip-fast-3", fuzzer: "fuzz.rubyzip.fast", role: nil,   cmplog: nil,                   foreign: false, schedule: "lin",     afl_flags: [],          color: "#0284c7" },
-    { id: :"zip-fast-4", fuzzer: "fuzz.rubyzip.fast", role: nil,   cmplog: nil,                   foreign: false, schedule: "rare",    afl_flags: [],          color: "#0369a1" },
-    { id: :"zip-ijon-1", fuzzer: "fuzz.rubyzip.ijon", role: nil,   cmplog: nil,                   foreign: false, schedule: "explore", afl_flags: [],          color: "#f59e0b" },
-    { id: :"zip-ijon-2", fuzzer: "fuzz.rubyzip.ijon", role: nil,   cmplog: nil,                   foreign: false, schedule: "coe",     afl_flags: ["-L", "0"], color: "#fbbf24" },
-    { id: :"zip-ijon-3", fuzzer: "fuzz.rubyzip.ijon", role: nil,   cmplog: nil,                   foreign: false, schedule: "fast",    afl_flags: [],          color: "#d97706" }
+    { id: :"zip-main",   fuzzer: "fuzz.rubyzip.fast", role: :main, cmplog: "fuzz.rubyzip.cmplog", schedule: "explore", afl_flags: [],          color: "#38bdf8" },
+    { id: :"zip-fast-1", fuzzer: "fuzz.rubyzip.fast", role: nil,   cmplog: nil,                   schedule: "fast",    afl_flags: [],          color: "#7dd3fc" },
+    { id: :"zip-fast-2", fuzzer: "fuzz.rubyzip.fast", role: nil,   cmplog: nil,                   schedule: "coe",     afl_flags: ["-L", "0"], color: "#0ea5e9" },
+    { id: :"zip-fast-3", fuzzer: "fuzz.rubyzip.fast", role: nil,   cmplog: nil,                   schedule: "lin",     afl_flags: [],          color: "#0284c7" },
+    { id: :"zip-fast-4", fuzzer: "fuzz.rubyzip.fast", role: nil,   cmplog: nil,                   schedule: "rare",    afl_flags: [],          color: "#0369a1" },
+    { id: :"zip-ijon-1", fuzzer: "fuzz.rubyzip.ijon", role: nil,   cmplog: nil,                   schedule: "explore", afl_flags: [],          color: "#f59e0b" },
+    { id: :"zip-ijon-2", fuzzer: "fuzz.rubyzip.ijon", role: nil,   cmplog: nil,                   schedule: "coe",     afl_flags: ["-L", "0"], color: "#fbbf24" },
+    { id: :"zip-ijon-3", fuzzer: "fuzz.rubyzip.ijon", role: nil,   cmplog: nil,                   schedule: "fast",    afl_flags: [],          color: "#d97706" }
   ].each do |w|
     worker w[:id], fuzzer: w[:fuzzer], sync_group: "afl", afl_role: w[:role] do
       cmplog w[:cmplog] if w[:cmplog]
       schedule w[:schedule]
       seeds from: :corpus_rubyzip_raw, filter: :self_pass, cache_key: "#{w[:fuzzer]}_pass"
       dict "harnesses/rubyzip/zip.dict"
-      foreign_sync :rubyzip_gen_bridge if w[:foreign]
       afl_flags(*w[:afl_flags]) unless w[:afl_flags].empty?
       mem_limit 1024
       env(**raw_env)

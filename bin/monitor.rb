@@ -424,7 +424,7 @@ module FuzzMonitor
                                  ""
                                end
 
-      sys_metrics_path = File.join(File.dirname(@afl_dir.to_s), "report", "sys_metrics.jsonl")
+      sys_metrics_path = File.file?(File.join(@afl_dir.to_s, "report", "sys_metrics.jsonl")) ? File.join(@afl_dir.to_s, "report", "sys_metrics.jsonl") : File.join(File.dirname(@afl_dir.to_s), "report", "sys_metrics.jsonl")
       sys_samples = RubyFuzzerReport::SysMetricsView.load_samples(sys_metrics_path)
       fleet_start_ts = fleet[:fuzzers].filter_map do |f|
         s = (f[:start_time] || (f[:stats] || {})["start_time"]).to_i
@@ -523,7 +523,7 @@ module FuzzMonitor
 
     def render_system_partial
       fleet, = load_fleet_and_context
-      sys_metrics_path = File.join(File.dirname(@afl_dir.to_s), "report", "sys_metrics.jsonl")
+      sys_metrics_path = File.file?(File.join(@afl_dir.to_s, "report", "sys_metrics.jsonl")) ? File.join(@afl_dir.to_s, "report", "sys_metrics.jsonl") : File.join(File.dirname(@afl_dir.to_s), "report", "sys_metrics.jsonl")
       sys_samples = RubyFuzzerReport::SysMetricsView.load_samples(sys_metrics_path)
       fleet_start_ts = fleet[:fuzzers].filter_map do |f|
         s = (f[:start_time] || (f[:stats] || {})["start_time"]).to_i
@@ -544,7 +544,7 @@ module FuzzMonitor
                         else
                           ""
                         end
-      sys_metrics_path = File.join(File.dirname(@afl_dir.to_s), "report", "sys_metrics.jsonl")
+      sys_metrics_path = File.file?(File.join(@afl_dir.to_s, "report", "sys_metrics.jsonl")) ? File.join(@afl_dir.to_s, "report", "sys_metrics.jsonl") : File.join(File.dirname(@afl_dir.to_s), "report", "sys_metrics.jsonl")
       system_tab_html = if File.file?(sys_metrics_path)
                           %(<button class="tab-btn" data-tab="system" onclick="selectTab('system')">System</button>)
                         else
@@ -846,6 +846,7 @@ module FuzzMonitor
 
     def contains_fuzzer_dirs?(dir)
       return false unless File.directory?(dir)
+      return true if File.file?(File.join(dir, "corpus.db"))
 
       Dir.glob(File.join(dir, "*")).any? do |sub|
         File.directory?(sub) &&

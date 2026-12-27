@@ -22,7 +22,7 @@ $LOAD_PATH.unshift(fuzz_lib) unless $LOAD_PATH.include?(fuzz_lib)
 require "ruby_fuzzer"
 
 DEFAULT_PRISM_REF = "c8bed4a27b52443d62ff79371280104f35a97ee5"
-DEFAULT_RUBY_REF = "37ffba9a664888cc75125eafa0cdbafb3d40e5ab"
+DEFAULT_RUBY_REF = "5798ffe0d7b14ed1885e462247e3e762a84aecc5"
 
 non_empty_env = ->(key) do
   val = ENV[key].to_s.strip
@@ -34,7 +34,7 @@ ruby_dir = non_empty_env.call("RUBY_DIR")
 max_input = Integer(non_empty_env.call("FUZZ_MAX_INPUT_SIZE") || "512")
 max_input_large = Integer(non_empty_env.call("FUZZ_MAX_INPUT_SIZE_LARGE") || "2048")
 max_ops = non_empty_env.call("FUZZ_CRUBY_MAX_OPS") || "15000"
-timeout_ms = non_empty_env.call("FUZZ_CRUBY_TIMEOUT_MS") || "1500"
+timeout_ms = non_empty_env.call("FUZZ_CRUBY_TIMEOUT_MS") || "0"
 base_env = {
   FUZZ_CRUBY_MAX_OPS: max_ops,
   FUZZ_CRUBY_TIMEOUT_MS: timeout_ms,
@@ -105,7 +105,7 @@ RubyFuzzer.campaign "cruby-exec" do
     peer_import group: "afl", worker: "main", alias: "peer_main_ppc"
     no_trim true
     mem_limit :none
-    env(**base_env.merge(FUZZ_CRUBY_ENGINE: "interp", FUZZ_CRUBY_TIMEOUT_MS: "2500", FUZZ_CRUBY_NO_SECCOMP: "1"))
+    env(**base_env.merge(FUZZ_CRUBY_ENGINE: "interp", FUZZ_CRUBY_NO_SECCOMP: "1"))
     color "#fbbf24"
   end
 
@@ -145,7 +145,7 @@ RubyFuzzer.campaign "cruby-exec" do
     { id: "zjit-1",   fuzzer: "fuzz.cruby.vmcheck", mutator: "libprismmutator.so", aux: "fuzz.cruby.sand", no_trim: true,  schedule: "explore", afl_flags: [], env: { FUZZ_CRUBY_ENGINE: "zjit", AFL_SAN_ABSTRACTION: "coverage_increase", PRISM_MUTATOR_BANDIT: "exp3", PRISM_MUTATOR_BANDIT_STATS: "tmp/fuzz-cruby/logs/bandit-zjit-1.csv" }, color: "#a855f7" },
     { id: "zjit-2",   fuzzer: "fuzz.cruby.vmcheck", mutator: "libprismmutator.so", no_trim: true,  schedule: "fast",    afl_flags: [],       env: { FUZZ_CRUBY_ENGINE: "zjit", PRISM_MUTATOR_PROFILE: "torture" }, color: "#e879f9" },
     # Fork-snapshot differential JIT oracle (interp vs ZJIT/YJIT observational equivalence)
-    { id: "jit-diff", fuzzer: "fuzz.cruby.vmcheck", mutator: "libprismmutator.so", no_trim: true,  schedule: "explore", afl_flags: [],       env: { FUZZ_CRUBY_ENGINE: "interp", FUZZ_CRUBY_JIT_DIFF: non_empty_env.call("FUZZ_CRUBY_JIT_DIFF") || "zjit", FUZZ_CRUBY_TIMEOUT_MS: "500" }, color: "#f59e0b" },
+    { id: "jit-diff", fuzzer: "fuzz.cruby.vmcheck", mutator: "libprismmutator.so", no_trim: true,  schedule: "explore", afl_flags: [],       env: { FUZZ_CRUBY_ENGINE: "interp", FUZZ_CRUBY_JIT_DIFF: non_empty_env.call("FUZZ_CRUBY_JIT_DIFF") || "zjit" }, color: "#f59e0b" },
     # GC compaction & internal consistency verification worker (VM_CHECK_MODE=1 + UBSan + VWA Slab/xmalloc Sanitizer)
     { id: "gc",       fuzzer: "fuzz.cruby.slabsan", mutator: "libprismmutator.so", no_trim: true,  schedule: "explore", afl_flags: [],       env: { FUZZ_CRUBY_ENGINE: "interp", FUZZ_CRUBY_GC_VERIFY: "2", PRISM_MUTATOR_PROFILE: "torture" }, color: "#f97316" },
     # Dedicated Ractor worker (VM_CHECK_MODE=1 + UBSan + VWA Slab/xmalloc Sanitizer — arm64-safe replacement for ASan!)

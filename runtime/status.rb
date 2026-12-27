@@ -1,11 +1,12 @@
 #!/usr/bin/env ruby
 # frozen_string_literal: true
 
+require "json"
+require "open3"
 require "rbconfig"
 
 module RubyFuzzer
-  # Terminal dashboard and queue/origin metrics collector for running AFL++ and
-  # grammar-generator workers.
+  # LibAFL-native terminal dashboard backed by SQLite `corpus.db`.
   module Status
     topology_lib = File.join(__dir__, "topology.rb")
     require topology_lib if File.file?(topology_lib)
@@ -18,110 +19,95 @@ module RubyFuzzer
     CYAN = "\e[36m"
     RESET = "\e[0m"
 
-    DEFAULT_ALIASES = { "seeds" => "grammar" }.freeze
-    DEFAULT_GENERATOR = {
-      gid: "grammar",
-      worker_id: "grammar",
-      seeds_dir: "/tmp/afl-tmpdir/grammar/seeds",
-      schedule: "lrama"
-    }.freeze
-    DEFAULT_GRAMMAR_SEEDS_DIR = DEFAULT_GENERATOR[:seeds_dir]
+    ALIVE_THRESHOLD_SEC = 30
+
+    SQLITE_QUERY_PY = <<~PY
+      import json, sqlite3, sys
+
+      db_path = sys.argv[1]
+      conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2.0)
+      conn.row_factory = sqlite3.Row
+
+      tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+
+      workers = []
+      if "worker_stats" in tables:
+          cols = {r[1] for r in conn.execute("PRAGMA table_info(worker_stats)")}
+          has_st = "start_time" in cols
+          has_ms = "map_size" in cols
+          has_rss = "rss_kb" in cols
+          has_stab = "stability" in cols
+          for r in conn.execute("SELECT * FROM worker_stats ORDER BY worker ASC"):
+              workers.append({
+                  "worker": r["worker"],
+                  "start_time": int(r["start_time"]) if has_st and r["start_time"] is not None else 0,
+                  "map_size": int(r["map_size"]) if has_ms and r["map_size"] is not None else 0,
+                  "execs": int(r["execs"] or 0),
+                  "execs_per_sec": float(r["execs_per_sec"] or 0.0),
+                  "corpus_count": int(r["corpus_count"] or 0),
+                  "edges": int(r["edges"] or 0),
+                  "crashes": int(r["crashes"] or 0),
+                  "timeouts": int(r["timeouts"] or 0),
+                  "stability": float(r["stability"]) if has_stab and r["stability"] is not None else None,
+                  "rss_kb": int(r["rss_kb"]) if has_rss and r["rss_kb"] is not None else 0,
+                  "updated_at": int(r["updated_at"] or 0),
+              })
+
+      entry_aggs = {}
+      if "entries" in tables:
+          ecols = {r[1] for r in conn.execute("PRAGMA table_info(entries)")}
+          unstable_expr = "SUM(CASE WHEN unstable_edges > 0 THEN 1 ELSE 0 END)" if "unstable_edges" in ecols else "0"
+          quar_expr = "SUM(quarantined)" if "quarantined" in ecols else "0"
+          for r in conn.execute(
+              f"SELECT worker, {unstable_expr} AS unstable_cnt, {quar_expr} AS quarantined_cnt "
+              "FROM entries GROUP BY worker"
+          ):
+              entry_aggs[r["worker"]] = {
+                  "unstable_cnt": int(r["unstable_cnt"] or 0),
+                  "quarantined_cnt": int(r["quarantined_cnt"] or 0),
+              }
+
+      unique_blobs = 0
+      if "blobs" in tables:
+          unique_blobs = int(conn.execute("SELECT COUNT(*) FROM blobs").fetchone()[0])
+
+      open_clusters = 0
+      fixed_clusters = 0
+      clusters = []
+      if "clusters" in tables:
+          for r in conn.execute("SELECT status, COUNT(*) AS cnt FROM clusters GROUP BY status"):
+              st = (r["status"] or "open").lower()
+              if st == "open":
+                  open_clusters += int(r["cnt"] or 0)
+              elif st == "fixed":
+                  fixed_clusters += int(r["cnt"] or 0)
+
+          for r in conn.execute(
+              "SELECT id, signature, count, smallest_len, status "
+              "FROM clusters "
+              "ORDER BY (status = 'open') DESC, count DESC, id ASC "
+              "LIMIT 10"
+          ):
+              clusters.append({
+                  "id": int(r["id"]),
+                  "signature": r["signature"] or "",
+                  "count": int(r["count"] or 0),
+                  "smallest_len": int(r["smallest_len"]) if r["smallest_len"] is not None else None,
+                  "status": r["status"] or "open",
+              })
+
+      conn.close()
+      print(json.dumps({
+          "workers": workers,
+          "entry_aggs": entry_aggs,
+          "unique_blobs": unique_blobs,
+          "open_clusters": open_clusters,
+          "fixed_clusters": fixed_clusters,
+          "clusters": clusters,
+      }))
+    PY
 
     module_function
-
-    def default_context
-      {
-        topo: nil,
-        aliases: DEFAULT_ALIASES,
-        generators: { "grammar" => DEFAULT_GENERATOR },
-        consumer_grammar_workers: {},
-        seed_basename_workers: {}
-      }
-    end
-
-    def build_context(afl_dir = nil, topo: nil)
-      resolved_topo = if !topo.nil?
-                        topo == false ? nil : topo
-                      elsif defined?(RubyFuzzer::Topology)
-                        afl_dir ? RubyFuzzer::Topology.discover(afl_dir: afl_dir) : RubyFuzzer::Topology.discover
-                      end
-      aliases = if defined?(RubyFuzzer::Topology)
-                  RubyFuzzer::Topology.sync_aliases(resolved_topo)
-                else
-                  DEFAULT_ALIASES
-                end
-
-      gens_by_id = {}
-      if resolved_topo && resolved_topo["generators"].is_a?(Hash)
-        resolved_topo["generators"].each do |gid, gspec|
-          next unless gspec.is_a?(Hash) && gspec["kind"] == "grammar"
-
-          gens_by_id[gid.to_s] = {
-            gid: gid.to_s,
-            seeds_dir: gspec["seeds_dir"] || "/tmp/afl-tmpdir/#{gid}/seeds",
-            schedule: gspec["schedule"] || (gspec["script"] ? "gen" : "lrama")
-          }
-        end
-      end
-
-      generators = {}
-      if resolved_topo && resolved_topo["workers"].is_a?(Array)
-        resolved_topo["workers"].each do |w|
-          next unless w.is_a?(Hash) && w["kind"] == "generator"
-
-          gid = w["generator"].to_s
-          gcfg = gens_by_id[gid]
-          next unless gcfg
-
-          wid = w["id"].to_s
-          generators[wid] = gcfg.merge(worker_id: wid)
-        end
-      end
-
-      # Include any grammar generator definitions without explicit worker entries,
-      # or fallback cleanly when no topology is discovered.
-      gens_by_id.each do |gid, gcfg|
-        next if generators.values.any? { |entry| entry[:gid] == gid }
-
-        generators[gid] = gcfg.merge(worker_id: gid)
-      end
-
-      if generators.empty? && (resolved_topo.nil? || gens_by_id.empty?)
-        generators["grammar"] = DEFAULT_GENERATOR.dup
-      end
-
-      # Map each AFL consumer worker ID (and unique non-"seeds" seed directory basenames)
-      # back to the canonical grammar generator worker ID for contribution tracking.
-      consumer_grammar_workers = {}
-      if resolved_topo && resolved_topo["workers"].is_a?(Array)
-        worker_by_gid = generators.values.each_with_object({}) { |cfg, h| h[cfg[:gid]] = cfg[:worker_id] }
-        resolved_topo["workers"].each do |w|
-          next unless w.is_a?(Hash) && w["kind"] != "generator"
-
-          f_gens = Array(w["foreign_sync"]).map(&:to_s).filter_map { |gid| worker_by_gid[gid] }.uniq
-          consumer_grammar_workers[w["id"].to_s] = f_gens unless f_gens.empty?
-        end
-      end
-
-      counts = Hash.new(0)
-      candidates = {}
-      generators.each_value do |cfg|
-        base = File.basename(cfg[:seeds_dir].to_s)
-        next if base.empty? || base == "seeds" || base == "grammar"
-
-        counts[base] += 1
-        candidates[base] = cfg[:worker_id]
-      end
-      seed_basename_workers = candidates.select { |base, _| counts[base] == 1 }
-
-      {
-        topo: resolved_topo,
-        aliases: aliases,
-        generators: generators,
-        consumer_grammar_workers: consumer_grammar_workers,
-        seed_basename_workers: seed_basename_workers
-      }
-    end
 
     def format_int(num)
       num.to_i.to_s.reverse.gsub(/(\d{3})(?=\d)/, '\\1,').reverse
@@ -171,338 +157,16 @@ module RubyFuzzer
       end
     end
 
-    def grammar_sync_worker(fuzzer, sync_tag, ctx: default_context)
-      seed_basename_workers = ctx[:seed_basename_workers]
-      generators = ctx[:generators]
-      consumer_grammar_workers = ctx[:consumer_grammar_workers]
+    def format_rss(rss_kb)
+      kb = rss_kb.to_i
+      return "-" if kb <= 0
 
-      return seed_basename_workers[sync_tag] if seed_basename_workers.key?(sync_tag)
-
-      stripped = sync_tag.sub(/_\d+\z/, "")
-      return seed_basename_workers[stripped] if seed_basename_workers.key?(stripped)
-
-      if generators.key?(sync_tag)
-        return sync_tag
-      end
-
-      if (matched_gen = generators.values.find { |cfg| cfg[:gid] == sync_tag || cfg[:gid] == stripped })
-        return matched_gen[:worker_id]
-      end
-
-      if sync_tag =~ /\A(?:grammar|seeds)(?:_\d+)?\z/
-        f_gens = consumer_grammar_workers[fuzzer]
-        return f_gens.first if f_gens && f_gens.size == 1
-        return generators.keys.first if generators.size == 1
-
-        return "grammar"
-      end
-
-      nil
-    end
-
-    def grammar_origin?(name, ctx: default_context)
-      name == "grammar" || ctx[:generators].key?(name)
-    end
-
-    def normalize_origin(origin, ctx: default_context)
-      aliases = ctx[:aliases]
-      return aliases[origin] if aliases.key?(origin)
-      return "grammar" if origin =~ /\A(?:grammar|seeds)(?:_\d+)?\z/
-      return "ijon" if origin =~ /\Aijon(?:_\d+|_peer)?\z/
-      return "diff" if origin =~ /\Adiff(?:_\d+|_peer)?\z/
-
-      origin
-    end
-
-    def worker_root_dirs(afl_dir, ctx: default_context)
-      dirs = []
-      topo = ctx[:topo]
-      if topo && defined?(RubyFuzzer::Topology)
-        dirs.concat(RubyFuzzer::Topology.sync_group_dirs(topo, base_dir: File.dirname(File.expand_path(afl_dir))))
-      end
-      dirs.concat([afl_dir, "#{afl_dir}-ijon"])
-      dirs.map { |d| File.expand_path(d) }.uniq.select { |d| Dir.exist?(d) }
-    end
-
-    def find_worker_dir(afl_dir, name, ctx: default_context)
-      worker_root_dirs(afl_dir, ctx: ctx).each do |root|
-        d = File.join(root, name)
-        return d if Dir.exist?(d)
-      end
-      File.join(afl_dir, name)
-    end
-
-    def pid_alive?(pid)
-      return false if pid <= 0
-
-      Process.kill(0, pid)
-      true
-    rescue Errno::ESRCH
-      false
-    rescue Errno::EPERM
-      true
-    end
-
-    def parse_stats_file(path)
-      stats = {}
-      File.foreach(path) do |line|
-        key, val = line.split(":", 2)
-        next unless key && val
-
-        stats[key.strip] = val.strip
-      end
-      stats
-    rescue Errno::ENOENT, Errno::ENOTDIR
-      {}
-    rescue IOError, SystemCallError => e
-      warn "[status] failed to read stats file #{path}: #{e.class}: #{e.message}"
-      {}
-    end
-
-    def parse_queue_entry(fuzzer, fname, ctx: default_context)
-      raw_id = fname[/\Aid:(\d+),/, 1]
-      return :skip unless raw_id
-
-      id = raw_id.to_i.to_s
-      if fname =~ /\Aid:\d+,sync:([^,]+),src:(?:id:)?([^,+]+)/
-        raw_peer = Regexp.last_match(1)
-        src_ref = Regexp.last_match(2)
-        if (gen_worker = grammar_sync_worker(fuzzer, raw_peer, ctx: ctx))
-          [:grammar_sync, id, src_ref, gen_worker].freeze
-        else
-          peer = normalize_origin(raw_peer, ctx: ctx)
-          src_key = src_ref =~ /\A\d+\z/ ? src_ref.to_i.to_s : src_ref
-          [:peer_sync, id, peer, src_key].freeze
-        end
-      elsif fname =~ /\Aid:\d+(?:,time:\d+,execs:\d+)?,orig:/
-        [:seed, id].freeze
+      if kb >= 1024 * 1024
+        format("%.1fG", kb / (1024.0 * 1024.0))
+      elsif kb >= 1024
+        format("%.1fM", kb / 1024.0)
       else
-        srcs = (fname[/\Aid:\d+,src:([0-9+]+)/, 1]&.split("+") || []).map { |s| s.to_i.to_s }.freeze
-        [:local, id, srcs].freeze
-      end
-    end
-
-    def compute_contributions(afl_dir, queue_entry_cache = (@queue_entry_cache ||= {}), topo: nil, ctx: nil)
-      ctx ||= build_context(afl_dir, topo: topo)
-      origin = Hash.new { |h, k| h[k] = {} }
-      sync_items = []
-      local_items = []
-      grammar_shared_srcs = Hash.new { |h, k| h[k] = {} }
-
-      worker_root_dirs(afl_dir, ctx: ctx).flat_map { |r| Dir.glob(File.join(r, "*/queue")) }.each do |qdir|
-        next if File.symlink?(qdir)
-
-        fuzzer = File.basename(File.dirname(qdir))
-        entries = begin
-          Dir.children(qdir)
-        rescue Errno::ENOENT, Errno::ENOTDIR
-          next
-        rescue SystemCallError => e
-          warn "[status] failed to list queue dir #{qdir}: #{e.class}: #{e.message}"
-          next
-        end
-        fuzzer_cache = (queue_entry_cache[fuzzer] ||= {})
-        if fuzzer_cache.size > entries.size + 1024
-          present = entries.each_with_object({}) { |fn, h| h[fn] = true }
-          fuzzer_cache.select! { |fn, _| present[fn] }
-        end
-
-        entries.each do |f|
-          parsed = (fuzzer_cache[f] ||= parse_queue_entry(fuzzer, f, ctx: ctx))
-          next if parsed == :skip
-
-          case parsed[0]
-          when :grammar_sync
-            gen_name = parsed[3] || "grammar"
-            origin[fuzzer][parsed[1]] = gen_name
-            grammar_shared_srcs[gen_name][parsed[2]] = true
-          when :peer_sync
-            origin[fuzzer][parsed[1]] = parsed[2]
-            sync_items << [fuzzer, parsed[1], parsed[2], parsed[3]]
-          when :seed
-            origin[fuzzer][parsed[1]] = :seed
-          when :local
-            origin[fuzzer][parsed[1]] = fuzzer
-            local_items << [fuzzer, parsed[1], parsed[2]]
-          end
-        end
-      end
-
-      # Propagate transitive origins to fixed point across multi-hop syncs
-      # (e.g. grammar -> ijon -> main -> main-4 -> main -> msan)
-      16.times do
-        changed = false
-        sync_items.each do |fuzzer, id, peer, src_ref|
-          src_orig = origin[peer][src_ref]
-          new_orig = (src_orig && src_orig != :seed) ? src_orig : peer
-          if origin[fuzzer][id] != new_orig
-            origin[fuzzer][id] = new_orig
-            changed = true
-          end
-        end
-        local_items.each do |fuzzer, id, srcs|
-          foreign = srcs.filter_map { |s| origin[fuzzer][s] }.reject { |o| o == :seed || o == fuzzer }.uniq
-          gram_orig = foreign.find { |o| grammar_origin?(o, ctx: ctx) }
-          new_orig = gram_orig || foreign.first || fuzzer
-          if origin[fuzzer][id] != new_orig
-            origin[fuzzer][id] = new_orig
-            changed = true
-          end
-        end
-        break unless changed
-      end
-
-      shared_ids = Hash.new { |h, k| h[k] = {} }
-      sync_items.each do |_fuzzer, _id, peer, src_ref|
-        src_orig = origin[peer][src_ref]
-        if src_orig.nil? || src_orig == :seed || src_orig == peer
-          shared_ids[peer][src_ref] = true
-        end
-      end
-
-      shared = Hash.new(0)
-      shared_ids.each { |peer, ids| shared[peer] = ids.size }
-      grammar_shared_srcs.each { |gen_name, srcs| shared[gen_name] = srcs.size }
-
-      descendants = Hash.new(0)
-      local_items.each do |fuzzer, _id, srcs|
-        foreign = srcs.filter_map { |s| origin[fuzzer][s] }.reject { |o| o == :seed || o == fuzzer }.uniq
-        foreign.each { |o| descendants[o] += 1 }
-      end
-
-      { shared: shared, descendants: descendants }
-    rescue SystemCallError, IOError => e
-      warn "[status] compute_contributions failed for #{afl_dir}: #{e.class}: #{e.message}"
-      { shared: Hash.new(0), descendants: Hash.new(0) }
-    end
-
-    def count_active_findings(dir, fallback)
-      return fallback unless Dir.exist?(dir)
-
-      Dir.children(dir).count { |f| f.start_with?("id:") }
-    rescue Errno::ENOENT, Errno::ENOTDIR
-      fallback
-    end
-
-    def collect_fuzzer_rows(afl_dir, expected_fuzzers, started_at, now, topo: nil, ctx: nil)
-      ctx ||= build_context(afl_dir, topo: topo)
-      generators = ctx[:generators]
-      discovered = worker_root_dirs(afl_dir, ctx: ctx).flat_map { |r| Dir.glob(File.join(r, "*/fuzzer_stats")) }.map { |p| File.basename(File.dirname(p)) }
-      names = (expected_fuzzers + discovered).uniq
-
-      names.map do |name|
-        worker_dir = find_worker_dir(afl_dir, name, ctx: ctx)
-        stats_path = File.join(worker_dir, "fuzzer_stats")
-        if File.exist?(stats_path)
-          stats = parse_stats_file(stats_path)
-          pid = stats["fuzzer_pid"].to_i
-          alive = pid_alive?(pid)
-          sched = stats["power_mode"] || stats["command_line"]&.[](/-p\s+(\S+)/, 1) || "fast"
-          is_generator = stats["fuzzer_role"] == "generator"
-          files_created = (stats["files_created"] || stats["corpus_count"]).to_i
-          start_t = stats["start_time"].to_i
-          elapsed = start_t > 0 ? [now - start_t, 1].max : [now - started_at, 1].max
-          avg_files_rate = if stats["avg_files_per_sec"]
-                             stats["avg_files_per_sec"].to_f
-                           else
-                             files_created.to_f / elapsed
-                           end
-          files_rate = stats["files_per_sec"] ? stats["files_per_sec"].to_f : avg_files_rate
-          {
-            name: name,
-            role: is_generator ? :generator : :fuzzer,
-            state: alive ? :alive : :dead,
-            sched: sched,
-            execs_per_sec: stats["execs_per_sec"].to_f,
-            execs_done: stats["execs_done"].to_i,
-            attempts_done: (stats["attempts_done"] || stats["execs_done"]).to_i,
-            files_created: files_created,
-            pending_files: stats["pending_files"].to_i,
-            max_pending_files: (stats["max_pending_files"] || "50000").to_i,
-            files_pruned: stats["files_pruned"].to_i,
-            duplicates_skipped: stats["duplicates_skipped"].to_i,
-            files_per_sec: files_rate,
-            avg_files_per_sec: avg_files_rate,
-            cycles_done: stats["cycles_done"].to_i,
-            corpus_count: stats["corpus_count"].to_i,
-            pending_total: stats["pending_total"].to_i,
-            pending_favs: stats["pending_favs"].to_i,
-            bitmap_cvg: stats["bitmap_cvg"] || "0.00%",
-            edges_found: stats["edges_found"].to_i,
-            total_edges: stats["total_edges"].to_i,
-            saved_crashes: count_active_findings(File.join(worker_dir, "crashes"), stats["saved_crashes"].to_i),
-            saved_hangs: count_active_findings(File.join(worker_dir, "hangs"), stats["saved_hangs"].to_i),
-            last_find: stats["last_find"].to_i,
-            start_time: start_t
-          }
-        elsif (gen_cfg = generators[name]) && Dir.exist?(gen_cfg[:seeds_dir])
-          pending = begin
-            Dir.children(gen_cfg[:seeds_dir]).count { |f| !f.start_with?(".") }
-          rescue Errno::ENOENT, Errno::ENOTDIR
-            0
-          rescue SystemCallError => e
-            warn "[status] failed to list generator seeds dir #{gen_cfg[:seeds_dir]}: #{e.class}: #{e.message}"
-            0
-          end
-          elapsed = [now - started_at, 1].max
-          rate = pending.to_f / elapsed
-          {
-            name: name,
-            role: :generator,
-            state: pending > 0 ? :alive : :starting,
-            sched: gen_cfg[:schedule],
-            execs_per_sec: 0.0,
-            execs_done: 0,
-            attempts_done: pending,
-            files_created: pending,
-            pending_files: pending,
-            max_pending_files: 50_000,
-            files_pruned: 0,
-            duplicates_skipped: 0,
-            files_per_sec: rate,
-            avg_files_per_sec: rate,
-            cycles_done: 0,
-            corpus_count: pending,
-            pending_total: 0,
-            pending_favs: 0,
-            bitmap_cvg: "-",
-            edges_found: 0,
-            total_edges: 0,
-            saved_crashes: 0,
-            saved_hangs: 0,
-            last_find: pending > 0 ? now : 0,
-            start_time: started_at
-          }
-        else
-          is_gen = generators.key?(name) || name == "grammar"
-          {
-            name: name,
-            role: is_gen ? :generator : :fuzzer,
-            state: :starting,
-            sched: is_gen ? (generators.dig(name, :schedule) || "lrama") : "-",
-            execs_per_sec: 0.0,
-            execs_done: 0,
-            attempts_done: 0,
-            files_created: 0,
-            pending_files: 0,
-            max_pending_files: 50_000,
-            files_pruned: 0,
-            duplicates_skipped: 0,
-            files_per_sec: 0.0,
-            avg_files_per_sec: 0.0,
-            cycles_done: 0,
-            corpus_count: 0,
-            pending_total: 0,
-            pending_favs: 0,
-            bitmap_cvg: "0.00%",
-            edges_found: 0,
-            total_edges: 0,
-            saved_crashes: 0,
-            saved_hangs: 0,
-            last_find: 0,
-            start_time: 0
-          }
-        end
+        "#{kb}K"
       end
     end
 
@@ -521,202 +185,290 @@ module RubyFuzzer
       "#{color}#{formatted}#{RESET}"
     end
 
-    def render(afl_dir, expected_fuzzers, started_at, page, contribs, topo: nil, ctx: nil)
-      ctx ||= build_context(afl_dir, topo: topo)
-      now = Time.now.to_i
-      rows = collect_fuzzer_rows(afl_dir, expected_fuzzers, started_at, now, ctx: ctx)
-      afl_rows = rows.reject { |r| r[:role] == :generator }
-      gen_rows = rows.select { |r| r[:role] == :generator }
+    def corpus_db_for(path)
+      return nil if path.nil? || path.to_s.empty?
 
-      alive_count = afl_rows.count { |r| r[:state] == :alive }
-      total_execs_sec = afl_rows.select { |r| r[:state] == :alive }.sum { |r| r[:execs_per_sec] }
-      total_execs = afl_rows.sum { |r| r[:execs_done] }
-      max_corpus = afl_rows.map { |r| r[:corpus_count] }.max || 0
-      max_cvg = afl_rows.map { |r| r[:bitmap_cvg].to_f }.max || 0.0
-      total_crashes = rows.sum { |r| r[:saved_crashes] }
-      total_hangs = afl_rows.sum { |r| r[:saved_hangs] }
+      expanded = File.expand_path(path)
+      return expanded if File.file?(expanded)
+
+      [
+        File.join(expanded, "corpus.db"),
+        File.join(File.dirname(expanded), "corpus.db")
+      ].find { |p| File.file?(p) }
+    end
+
+    def query_db(db_path)
+      out, err, st = Open3.capture3("python3", "-c", SQLITE_QUERY_PY, db_path)
+      raise "sqlite query failed: #{err.strip}" unless st.success?
+
+      JSON.parse(out)
+    end
+
+    def worker_schedule(name, topo)
+      return nil unless topo.is_a?(Hash)
+
+      w = Array(topo["workers"]).find { |item| item.is_a?(Hash) && item["id"].to_s == name.to_s }
+      return nil unless w
+
+      s = w["schedule"].to_s
+      s.empty? ? nil : s
+    end
+
+    def collect_data(afl_dir, expected_fuzzers = [], now: Time.now.to_i, topo: nil)
+      db_path = corpus_db_for(afl_dir)
+      return { db_path: nil, rows: [], unique_blobs: 0, open_clusters: 0, fixed_clusters: 0, clusters: [] } unless db_path
+
+      payload = query_db(db_path)
+      raw_workers = payload["workers"] || []
+      entry_aggs = payload["entry_aggs"] || {}
+      by_name = raw_workers.each_with_object({}) { |w, h| h[w["worker"].to_s] = w }
+      names = (Array(expected_fuzzers).map(&:to_s) + by_name.keys).uniq
+
+      rows = names.map do |name|
+        agg = entry_aggs[name] || {}
+        if (w = by_name[name])
+          updated_at = w["updated_at"].to_i
+          alive = updated_at > 0 && (now - updated_at) <= ALIVE_THRESHOLD_SEC
+          map_size = w["map_size"].to_i
+          edges = w["edges"].to_i
+          bitmap_pct = map_size > 0 ? format("%.2f%%", (edges.to_f / map_size) * 100.0) : "-"
+          stab = w["stability"]
+          stab_pct = stab.nil? ? "-" : format("%.1f%%", stab.to_f)
+          {
+            name: name,
+            state: alive ? :alive : :dead,
+            sched: worker_schedule(name, topo) || "fast",
+            start_time: w["start_time"].to_i,
+            map_size: map_size,
+            execs: w["execs"].to_i,
+            execs_per_sec: w["execs_per_sec"].to_f,
+            corpus_count: w["corpus_count"].to_i,
+            edges: edges,
+            bitmap_pct: bitmap_pct,
+            stability_pct: stab_pct,
+            crashes: w["crashes"].to_i,
+            timeouts: w["timeouts"].to_i,
+            rss_kb: w["rss_kb"].to_i,
+            unstable_cnt: agg["unstable_cnt"].to_i,
+            quarantined_cnt: agg["quarantined_cnt"].to_i,
+            updated_at: updated_at
+          }
+        else
+          {
+            name: name,
+            state: :starting,
+            sched: worker_schedule(name, topo) || "-",
+            start_time: 0,
+            map_size: 0,
+            execs: 0,
+            execs_per_sec: 0.0,
+            corpus_count: 0,
+            edges: 0,
+            bitmap_pct: "-",
+            stability_pct: "-",
+            crashes: 0,
+            timeouts: 0,
+            rss_kb: 0,
+            unstable_cnt: agg["unstable_cnt"].to_i,
+            quarantined_cnt: agg["quarantined_cnt"].to_i,
+            updated_at: 0
+          }
+        end
+      end
+
+      clusters = Array(payload["clusters"]).map do |c|
+        {
+          id: c["id"].to_i,
+          signature: c["signature"].to_s.gsub(/[\r\n\t]+/, " ").strip,
+          count: c["count"].to_i,
+          smallest_len: c["smallest_len"]&.to_i,
+          status: c["status"].to_s
+        }
+      end
+
+      {
+        db_path: db_path,
+        rows: rows,
+        unique_blobs: payload["unique_blobs"].to_i,
+        open_clusters: payload["open_clusters"].to_i,
+        fixed_clusters: payload["fixed_clusters"].to_i,
+        clusters: clusters
+      }
+    end
+
+    def render_dashboard(afl_dir, expected_fuzzers = [], started_at: Time.now.to_i, page: 1, now: Time.now.to_i, topo: nil, clear: true)
+      resolved_topo = if !topo.nil?
+                        topo == false ? nil : topo
+                      elsif defined?(RubyFuzzer::Topology)
+                        RubyFuzzer::Topology.discover(afl_dir: afl_dir)
+                      end
+
+      page1_tab = page == 1 ? "#{BOLD}#{CYAN}[1: Overview]#{RESET}" : "#{DIM} 1: Overview #{RESET}"
+      page2_tab = page == 2 ? "#{BOLD}#{CYAN}[2: Diagnostics & Clusters]#{RESET}" : "#{DIM} 2: Diagnostics & Clusters #{RESET}"
+
+      campaign_name = resolved_topo.is_a?(Hash) ? resolved_topo["name"].to_s.strip : ""
+      dashboard_title = campaign_name.empty? ? "LibAFL Fleet Dashboard" : "#{campaign_name} — LibAFL Fleet Dashboard"
+
+      out = clear ? +"\e[H\e[J" : +""
+
+      begin
+        data = collect_data(afl_dir, expected_fuzzers, now: now, topo: resolved_topo)
+      rescue StandardError => e
+        out << "#{BOLD}#{CYAN}#{dashboard_title}#{RESET} #{DIM}(dir: #{afl_dir})#{RESET}   #{page1_tab} #{page2_tab}\n\n"
+        out << "  #{YELLOW}Waiting for corpus.db...#{RESET} #{DIM}(#{e.message})#{RESET}\n\n"
+        out << "#{DIM}[Tab/Space/1/2] Switch page   [q / Ctrl+C] Detach#{RESET}\n"
+        return out
+      end
+
+      if data[:db_path].nil?
+        out << "#{BOLD}#{CYAN}#{dashboard_title}#{RESET} #{DIM}(dir: #{afl_dir})#{RESET}   #{page1_tab} #{page2_tab}\n\n"
+        out << "  #{YELLOW}Waiting for corpus.db...#{RESET} #{DIM}(dir: #{afl_dir})#{RESET}\n\n"
+        out << "#{DIM}[Tab/Space/1/2] Switch page   [q / Ctrl+C] Detach#{RESET}\n"
+        return out
+      end
+
+      rows = data[:rows]
+      alive_count = rows.count { |r| r[:state] == :alive }
+      total_execs_sec = rows.select { |r| r[:state] == :alive }.sum { |r| r[:execs_per_sec] }
+      total_execs = rows.sum { |r| r[:execs] }
+      total_crashes = rows.sum { |r| r[:crashes] }
+      total_rss_kb = rows.sum { |r| r[:rss_kb] }
       earliest_start = rows.map { |r| r[:start_time] }.reject(&:zero?).min || started_at
       uptime = format_duration(now - earliest_start)
 
-      page1_tab = page == 1 ? "#{BOLD}#{CYAN}[1: Overview]#{RESET}" : "#{DIM} 1: Overview #{RESET}"
-      page2_tab = page == 2 ? "#{BOLD}#{CYAN}[2: Queue & Sync]#{RESET}" : "#{DIM} 2: Queue & Sync #{RESET}"
-
-      campaign_name = ctx[:topo].is_a?(Hash) ? ctx[:topo]["name"].to_s.strip : ""
-      dashboard_title = campaign_name.empty? ? "Ruby AFL++ Fleet Dashboard" : "#{campaign_name} — AFL++ Fleet Dashboard"
-
-      out = +"\e[H\e[J"
       out << "#{BOLD}#{CYAN}#{dashboard_title}#{RESET} "
-      out << "#{DIM}(uptime: #{uptime}, dir: #{afl_dir})#{RESET}   #{page1_tab} #{page2_tab}\n\n"
+      out << "#{DIM}(uptime: #{uptime}, db: #{data[:db_path]})#{RESET}   #{page1_tab} #{page2_tab}\n\n"
 
       crash_color = total_crashes > 0 ? "#{BOLD}#{RED}" : GREEN
-      hang_color = total_hangs > 0 ? "#{BOLD}#{YELLOW}" : GREEN
+      cluster_color = data[:open_clusters] > 0 ? "#{BOLD}#{RED}" : GREEN
       out << format(
-        "  #{BOLD}Fuzzers:#{RESET} %d/%d alive   " \
-        "#{BOLD}Speed:#{RESET} %s/s   " \
+        "  #{BOLD}Workers:#{RESET} %d/%d alive   " \
+        "#{BOLD}Uptime:#{RESET} %s   " \
         "#{BOLD}Execs:#{RESET} %s   " \
-        "#{BOLD}Corpus:#{RESET} %s   " \
-        "#{BOLD}Max Cov:#{RESET} %.2f%%   " \
-        "#{BOLD}Crashes:#{RESET} #{crash_color}%d#{RESET}   " \
-        "#{BOLD}Hangs:#{RESET} #{hang_color}%d#{RESET}\n\n",
-        alive_count, afl_rows.size,
-        format_int(total_execs_sec.round),
+        "#{BOLD}Speed:#{RESET} %s\n",
+        alive_count, rows.size,
+        uptime,
         format_int(total_execs),
-        format_int(max_corpus),
-        max_cvg,
-        total_crashes,
-        total_hangs
+        format_rate(total_execs_sec)
+      )
+      out << format(
+        "  #{BOLD}Corpus Blobs:#{RESET} %s   " \
+        "#{BOLD}Clusters:#{RESET} #{cluster_color}%d open#{RESET} / %d fixed   " \
+        "#{BOLD}Crashes:#{RESET} #{crash_color}%s#{RESET}   " \
+        "#{BOLD}RSS:#{RESET} %s\n\n",
+        format_int(data[:unique_blobs]),
+        data[:open_clusters],
+        data[:fixed_clusters],
+        format_int(total_crashes),
+        format_rss(total_rss_kb)
       )
 
-      name_width = ([10] + rows.map { |r| r[:name].to_s.length }).max
-      sched_width = ([8] + rows.map { |r| r[:sched].to_s.length }).max
+      name_width = ([10] + rows.map { |r| r[:name].length }).max
+      sched_width = ([7] + rows.map { |r| r[:sched].length }).max
 
-      header = if page == 1
-                 format(
-                   "%-#{name_width}s %-9s %-#{sched_width}s %12s %8s %17s %8s %6s",
-                   "FUZZER", "STATE", "SCHED", "EXEC/S", "COV %", "EDGES", "CRASHES", "HANGS"
-                 )
-               else
-                 format(
-                   "%-#{name_width}s %-9s %-#{sched_width}s %12s %14s %6s %8s %8s %11s %14s %8s %8s",
-                   "FUZZER", "STATE", "SCHED", "EXEC/S", "TOTAL EXECS", "CYCLES",
-                   "CORPUS", "SHARED", "DESCENDANTS", "LAST FIND", "PENDING", "PEND FAV"
-                 )
-               end
-      out << "#{BOLD}#{header}#{RESET}\n"
-      out << ("-" * header.length) << "\n"
+      if page == 1
+        header = format(
+          "%-#{name_width}s %-9s %-#{sched_width}s %11s %9s %17s %7s %8s %8s %8s",
+          "WORKER", "STATE", "SCHED", "EXECS/S", "BITMAP %", "EDGES", "STAB %", "CORPUS", "CRASHES", "RSS"
+        )
+        out << "#{BOLD}#{header}#{RESET}\n"
+        out << ("-" * header.length) << "\n"
 
-      afl_rows.each do |r|
-        state_str = state_badge(r[:state], 9)
-
-        if page == 1
-          crashes_str = if r[:saved_crashes] > 0
-                          "#{BOLD}#{RED}#{format('%8d', r[:saved_crashes])}#{RESET}"
-                        else
-                          format("%8d", 0)
-                        end
-
-          hangs_str = if r[:saved_hangs] > 0
-                        "#{BOLD}#{YELLOW}#{format('%6d', r[:saved_hangs])}#{RESET}"
-                      else
-                        format("%6d", 0)
-                      end
-
-          edges_str = if r[:total_edges] > 0
-                        "#{format_int(r[:edges_found])} / #{format_int(r[:total_edges])}"
-                      else
-                        "-"
-                      end
-
-          out << format(
-            "%-#{name_width}s %s %-#{sched_width}s %12s %8s %17s %s %s\n",
-            r[:name],
-            state_str,
-            r[:sched],
-            "#{format_int(r[:execs_per_sec].round)}/s",
-            r[:bitmap_cvg],
-            edges_str,
-            crashes_str,
-            hangs_str
-          )
+        if rows.empty?
+          out << "  #{DIM}(no workers reported yet)#{RESET}\n"
         else
-          last_find_str = if r[:last_find] > 0 && now >= r[:last_find]
-                            "#{format_duration(now - r[:last_find])} ago"
+          rows.each do |r|
+            state_str = state_badge(r[:state], 9)
+            edges_str = r[:map_size] > 0 ? "#{format_int(r[:edges])} / #{format_int(r[:map_size])}" : format_int(r[:edges])
+            crashes_str = if r[:crashes] > 0
+                            "#{BOLD}#{RED}#{format('%8s', format_int(r[:crashes]))}#{RESET}"
                           else
-                            "-"
+                            format("%8s", "0")
                           end
-
-          shared_count = contribs[:shared][r[:name]] || 0
-          desc_count = contribs[:descendants][r[:name]] || 0
-
-          out << format(
-            "%-#{name_width}s %s %-#{sched_width}s %12s %14s %6d %8s %8s %11s %14s %8s %8s\n",
-            r[:name],
-            state_str,
-            r[:sched],
-            "#{format_int(r[:execs_per_sec].round)}/s",
-            format_int(r[:execs_done]),
-            r[:cycles_done],
-            format_int(r[:corpus_count]),
-            format_int(shared_count),
-            format_int(desc_count),
-            last_find_str,
-            format_int(r[:pending_total]),
-            format_int(r[:pending_favs])
-          )
-        end
-      end
-
-      out << ("-" * header.length) << "\n"
-
-      if gen_rows.any?
-        gen_header = if page == 1
-                       format(
-                         "%-#{name_width}s %-9s %-#{sched_width}s %12s %8s %17s %8s %6s",
-                         "GENERATOR", "STATE", "MODE", "FILES/S", "CREATED", "PENDING", "CRASHES", "PRUNED"
-                       )
-                     else
-                       format(
-                         "%-#{name_width}s %-9s %-#{sched_width}s %12s %14s %6s %8s %8s %11s %14s %8s %8s",
-                         "GENERATOR", "STATE", "MODE", "FILES/S", "ATTEMPTS", "UNIQ %",
-                         "CREATED", "SHARED", "DESCENDANTS", "LAST FIND", "PENDING", "PRUNED"
-                       )
-                     end
-        out << "\n#{BOLD}#{gen_header}#{RESET}\n"
-        out << ("-" * gen_header.length) << "\n"
-
-        gen_rows.each do |g|
-          state_str = state_badge(g[:state], 9)
-          pend_raw = format("%17s", "#{format_int(g[:pending_files])} / #{format_int(g[:max_pending_files])}")
-          pend_str = g[:pending_files] >= g[:max_pending_files] ? "#{YELLOW}#{pend_raw}#{RESET}" : pend_raw
-          crashes_str = if g[:saved_crashes] > 0
-                          "#{BOLD}#{RED}#{format('%8d', g[:saved_crashes])}#{RESET}"
-                        else
-                          format("%8d", 0)
-                        end
-
-          if page == 1
             out << format(
-              "%-#{name_width}s %s %-#{sched_width}s %12s %8s %s %s %6s\n",
-              g[:name],
+              "%-#{name_width}s %s %-#{sched_width}s %11s %9s %17s %7s %8s %s %8s\n",
+              r[:name],
               state_str,
-              g[:sched],
-              format_rate(g[:files_per_sec]),
-              format_fit(g[:files_created], 8),
-              pend_str,
+              r[:sched],
+              format_rate(r[:execs_per_sec]),
+              r[:bitmap_pct],
+              edges_str,
+              r[:stability_pct],
+              format_fit(r[:corpus_count], 8),
               crashes_str,
-              format_fit(g[:files_pruned], 6)
-            )
-          else
-            last_find_str = if g[:last_find] > 0 && now >= g[:last_find]
-                              "#{format_duration(now - g[:last_find])} ago"
-                            else
-                              "-"
-                            end
-            uniq_pct = g[:attempts_done] > 0 ? format("%.1f%%", g[:files_created] * 100.0 / g[:attempts_done]) : "-"
-            shared_count = contribs[:shared][g[:name]] || 0
-            desc_count = contribs[:descendants][g[:name]] || 0
-
-            out << format(
-              "%-#{name_width}s %s %-#{sched_width}s %12s %14s %6s %8s %8s %11s %14s %8s %8s\n",
-              g[:name],
-              state_str,
-              g[:sched],
-              format_rate(g[:files_per_sec]),
-              format_fit(g[:attempts_done], 14),
-              uniq_pct,
-              format_fit(g[:files_created], 8),
-              format_fit(shared_count, 8),
-              format_fit(desc_count, 11),
-              last_find_str,
-              format_fit(g[:pending_files], 8),
-              format_fit(g[:files_pruned], 8)
+              format_rss(r[:rss_kb])
             )
           end
         end
-        out << ("-" * gen_header.length) << "\n"
+        out << ("-" * header.length) << "\n"
+      else
+        header = format(
+          "%-#{name_width}s %-9s %14s %11s %9s %9s %12s %8s",
+          "WORKER", "STATE", "EXECS", "EXECS/S", "TIMEOUTS", "UNSTABLE", "QUARANTINED", "RSS"
+        )
+        out << "#{BOLD}#{header}#{RESET}\n"
+        out << ("-" * header.length) << "\n"
+
+        if rows.empty?
+          out << "  #{DIM}(no workers reported yet)#{RESET}\n"
+        else
+          rows.each do |r|
+            state_str = state_badge(r[:state], 9)
+            tmout_str = if r[:timeouts] > 0
+                          "#{YELLOW}#{format('%9s', format_int(r[:timeouts]))}#{RESET}"
+                        else
+                          format("%9s", "0")
+                        end
+            out << format(
+              "%-#{name_width}s %s %14s %11s %s %9s %12s %8s\n",
+              r[:name],
+              state_str,
+              format_int(r[:execs]),
+              format_rate(r[:execs_per_sec]),
+              tmout_str,
+              format_int(r[:unstable_cnt]),
+              format_int(r[:quarantined_cnt]),
+              format_rss(r[:rss_kb])
+            )
+          end
+        end
+        out << ("-" * header.length) << "\n\n"
+
+        out << "#{BOLD}CLUSTERS#{RESET}\n"
+        clusters = data[:clusters]
+        if clusters.empty?
+          out << "  #{DIM}(no crash clusters)#{RESET}\n"
+        else
+          c_header = format("%-8s %7s %9s  %s", "STATUS", "COUNT", "MIN LEN", "SIGNATURE")
+          out << "#{BOLD}#{c_header}#{RESET}\n"
+          out << ("-" * [c_header.length, header.length].max) << "\n"
+          clusters.each do |c|
+            st_label = c[:status].upcase
+            st_color = case c[:status].downcase
+                       when "open" then "#{BOLD}#{RED}"
+                       when "fixed" then GREEN
+                       else YELLOW
+                       end
+            st_str = "#{st_color}#{format('%-8s', st_label)}#{RESET}"
+            min_len_str = c[:smallest_len] ? "#{format_int(c[:smallest_len])}B" : "-"
+            out << format(
+              "%s %7s %9s  %s\n",
+              st_str,
+              format_int(c[:count]),
+              min_len_str,
+              c[:signature]
+            )
+          end
+        end
       end
 
-      out << "#{DIM}[Tab/Space/1/2] Switch page   [Ctrl+B, w] Fuzzer window   [Ctrl+B, n/p] Next/Prev   [Ctrl+B, 0] Dashboard   [Ctrl+B, d] Detach   [Ctrl+C] Stop all#{RESET}\n"
+      out << "\n#{DIM}[Tab/Space/1/2] Switch page   [q / Ctrl+C] Detach#{RESET}\n"
+      out
+    end
+
+    def render(afl_dir, expected_fuzzers = [], started_at = Time.now.to_i, page = 1, _contribs = nil, topo: nil, ctx: nil, clear: true)
+      resolved_topo = topo.nil? && ctx.is_a?(Hash) ? ctx[:topo] : topo
+      out = render_dashboard(afl_dir, expected_fuzzers, started_at: started_at, page: page, topo: resolved_topo, clear: clear)
       $stdout.write(out)
       $stdout.flush
     rescue Errno::EPIPE
@@ -724,47 +476,65 @@ module RubyFuzzer
     end
 
     def run_cli(argv = ARGV)
+      args = argv.dup
+      once = false
+      page = 1
+      positional = []
+
+      until args.empty?
+        tok = args.shift
+        case tok
+        when "--once"
+          once = true
+        when "--page", "-p"
+          val = args.shift.to_i
+          page = val == 2 ? 2 : 1
+        when /\A--page=(\d+)\z/
+          page = Regexp.last_match(1).to_i == 2 ? 2 : 1
+        else
+          positional << tok
+        end
+      end
+
       default_topo = defined?(RubyFuzzer::Topology) ? RubyFuzzer::Topology.discover : nil
-      afl_dir = argv[0] || (default_topo ? RubyFuzzer::Topology.workspace_paths(default_topo)[:afl_dir] : "./tmp/fuzz/afl")
-      expected_fuzzers = argv[1..] || []
-      ctx = build_context(afl_dir)
+      afl_dir = positional[0] || (default_topo ? RubyFuzzer::Topology.workspace_paths(default_topo)[:afl_dir] : "./tmp/fuzz/afl")
+      expected_fuzzers = positional[1..] || []
+      started_at = Time.now.to_i
+
+      if once
+        render(afl_dir, expected_fuzzers, started_at, page, clear: false)
+        return 0
+      end
 
       if $stdin.tty?
         system("stty -icanon -echo 2>/dev/null")
       end
-      $stdout.write("\e[?25l")
+      $stdout.write("\e[?25l") if $stdout.tty?
       at_exit do
         if $stdin.tty?
           system("stty icanon echo 2>/dev/null")
         end
-        begin
-          $stdout.write("\e[?25h\n")
-          $stdout.flush
-        rescue Errno::EPIPE
-          nil
+        if $stdout.tty?
+          begin
+            $stdout.write("\e[?25h\n")
+            $stdout.flush
+          rescue Errno::EPIPE
+            nil
+          end
         end
       end
 
       Signal.trap("INT") { exit(0) }
       Signal.trap("TERM") { exit(0) }
 
-      started_at = Time.now.to_i
       script_mtime = File.mtime(__FILE__)
-      page = 1
-      contribs = { shared: Hash.new(0), descendants: Hash.new(0) }
-      last_contrib_update = 0
       stdin_open = !$stdin.closed?
 
       loop do
         if File.exist?(__FILE__) && File.mtime(__FILE__) != script_mtime
           exec(RbConfig.ruby, __FILE__, *argv)
         end
-        now = Time.now.to_i
-        if page == 2 && (now - last_contrib_update >= 15)
-          contribs = compute_contributions(afl_dir, ctx: ctx)
-          last_contrib_update = Time.now.to_i
-        end
-        render(afl_dir, expected_fuzzers, started_at, page, contribs, ctx: ctx)
+        render(afl_dir, expected_fuzzers, started_at, page, clear: true)
         if stdin_open
           if IO.select([$stdin], nil, nil, 1.0)
             begin
@@ -776,6 +546,8 @@ module RubyFuzzer
                 page = 2
               when "\t", " ", "\e[C", "\e[D", "h", "l", "n", "p"
                 page = page == 1 ? 2 : 1
+              when "q", "Q", "\u0003"
+                break
               end
             rescue IO::WaitReadable
               # ignore
@@ -788,6 +560,7 @@ module RubyFuzzer
           sleep 1.0
         end
       end
+      0
     end
   end
 end

@@ -455,15 +455,68 @@ module RubyFuzz
                 end
               end
 
+              # Cap crashes/hangs replayed during coverage collection so a noisy
+              # differential or sanitizer bug (e.g. 90k+ duplicate crash files)
+              # does not turn a 5s coverage pass into a multi-minute abort storm.
+              max_cov_crashes = Integer(ENV.fetch("FUZZ_COV_MAX_CRASHES", "200"))
               %w[crashes hangs].each do |sub|
+                break if crash_files.size >= max_cov_crashes
+
                 s_dir = File.join(d, sub)
                 next unless Dir.exist?(s_dir)
 
                 Dir.children(s_dir).sort.each do |fname|
+                  break if crash_files.size >= max_cov_crashes
                   next unless fname.start_with?("id")
                   next if fname.end_with?(".bt", ".min", ".md")
                   add_raw_file.call(File.join(s_dir, fname), crash_files, unwrap_cross: unwrap)
                 end
+              end
+            end
+
+            # 1b. LibAFL SQLite WAL corpus (corpus.db)
+            corpus_db = File.join(File.expand_path(ws_dir, repo_root), "corpus.db")
+            if File.file?(corpus_db)
+              libafl_dir = File.join(pwork, "libafl_queue")
+              FileUtils.rm_rf(libafl_dir)
+              FileUtils.mkdir_p(libafl_dir)
+              py_script = <<~PY
+                import os, sqlite3, sys
+                db_path, out_dir = sys.argv[1], sys.argv[2]
+                workers = [w for w in sys.argv[3:] if w]
+                conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+                if workers:
+                    ph = ",".join("?" * len(workers))
+                    sql = f"""
+                        SELECT DISTINCT b.rowid, b.sha256, b.data
+                        FROM blobs b
+                        JOIN entries e ON e.sha256 = b.sha256
+                        WHERE e.is_crash = 0 AND e.worker IN ({ph})
+                        ORDER BY b.rowid ASC
+                    """
+                    rows = conn.execute(sql, workers).fetchall()
+                else:
+                    rows = []
+                if not rows:
+                    rows = conn.execute("""
+                        SELECT b.rowid, b.sha256, b.data
+                        FROM blobs b
+                        WHERE NOT EXISTS (SELECT 1 FROM entries e WHERE e.sha256 = b.sha256 AND e.is_crash = 1)
+                        ORDER BY b.rowid ASC
+                    """).fetchall()
+                for idx, (_, sha, data) in enumerate(rows):
+                    hx = sha.hex()[:16] if isinstance(sha, (bytes, bytearray)) else str(idx)
+                    with open(os.path.join(out_dir, f"id:{idx:06d},{hx}"), "wb") as f:
+                        f.write(data)
+                conn.close()
+              PY
+              if system("python3", "-c", py_script, corpus_db, libafl_dir, *pair_workers.map(&:to_s))
+                Dir.children(libafl_dir).sort.each do |fname|
+                  next if fname.start_with?(".")
+                  add_raw_file.call(File.join(libafl_dir, fname), queue_files)
+                end
+              else
+                warn "Warning: failed to export LibAFL corpus from #{corpus_db}"
               end
             end
 

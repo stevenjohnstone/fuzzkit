@@ -336,7 +336,7 @@ fi
 CRUBY_SRC="$CACHE_ROOT/cruby-src-${RUBY_SHORT}"
 CRUBY_SRC_LOCK="$CACHE_ROOT/.cruby-src-${RUBY_SHORT}.lock"
 CRUBY_SRC_STAMP="$CRUBY_SRC/.cruby-ruby-afl-src.stamp"
-CRUBY_SRC_WANT="v1|${RUBY_DIR}|${RUBY_HEAD}"
+CRUBY_SRC_WANT="v3|${RUBY_DIR}|${RUBY_HEAD}"
 
 while ! mkdir "$CRUBY_SRC_LOCK" 2>/dev/null; do sleep 0.2; done
 if [ ! -f "$CRUBY_SRC/configure" ] || [ ! -f "$CRUBY_SRC_STAMP" ] || [ "$(cat "$CRUBY_SRC_STAMP" 2>/dev/null)" != "$CRUBY_SRC_WANT" ]; then
@@ -347,6 +347,23 @@ if [ ! -f "$CRUBY_SRC/configure" ] || [ ! -f "$CRUBY_SRC_STAMP" ] || [ "$(cat "$
     git -c safe.directory='*' -C "$RUBY_DIR" archive HEAD | tar -x -C "$CRUBY_SRC.tmp"
   else
     cp -a "$RUBY_DIR/." "$CRUBY_SRC.tmp/"
+    # Strip any in-source build artifacts (e.g. from /opt/ruby) so VPATH never
+    # tricks out-of-tree `make` into skipping dmyext.o / *-fake.rb / enc.mk.
+    find "$CRUBY_SRC.tmp" -maxdepth 2 -name '*.o' -delete
+    rm -rf "$CRUBY_SRC.tmp"/*-fake.rb \
+           "$CRUBY_SRC.tmp"/Makefile \
+           "$CRUBY_SRC.tmp"/GNUmakefile \
+           "$CRUBY_SRC.tmp"/rbconfig.rb \
+           "$CRUBY_SRC.tmp"/verconf.h \
+           "$CRUBY_SRC.tmp"/enc.mk \
+           "$CRUBY_SRC.tmp"/exts.mk \
+           "$CRUBY_SRC.tmp"/miniruby \
+           "$CRUBY_SRC.tmp"/ruby \
+           "$CRUBY_SRC.tmp"/libruby* \
+           "$CRUBY_SRC.tmp"/.ext \
+           "$CRUBY_SRC.tmp"/config.status \
+           "$CRUBY_SRC.tmp"/config.log \
+           "$CRUBY_SRC.tmp"/.config.cache
   fi
   [ -f "$CRUBY_SRC.tmp/gems/bundled_gems" ] && : > "$CRUBY_SRC.tmp/gems/bundled_gems"
   (cd "$CRUBY_SRC.tmp" && ([ -f configure ] || ./autogen.sh))
@@ -450,6 +467,14 @@ if [ ! -f "$CRUBY_BUILD/libruby-static.a" ] || [ ! -f "$CRUBY_BUILD/ext/extinit.
     if [ "${#YAML_CONF_EXTRA[@]}" -gt 0 ]; then
       export PKG_CONFIG_PATH="${YAML_PREFIX}/lib/pkgconfig${PKG_CONFIG_PATH:+:${PKG_CONFIG_PATH}}"
     fi
+    AFL_QUIET=1 \
+    AFL_LLVM_ALLOWLIST="$CRUBY_ALLOWLIST" \
+    ASAN_OPTIONS=detect_leaks=0 \
+      make yes-fake && \
+    AFL_QUIET=1 \
+    AFL_LLVM_ALLOWLIST="$CRUBY_ALLOWLIST" \
+    ASAN_OPTIONS=detect_leaks=0 \
+      make -j"$JOBS" dmyext.o dmyenc.o && \
     AFL_QUIET=1 \
     AFL_LLVM_ALLOWLIST="$CRUBY_ALLOWLIST" \
     ASAN_OPTIONS=detect_leaks=0 \

@@ -3,7 +3,7 @@
 `fuzzkit` uses a **two-repository triage workflow** to separate raw/AI-drafted crash findings (which may turn out to be security-sensitive) from public upstream bug reports:
 
 ```
-AFL++ / fuzzkit triage
+fuzzkit-libafl (corpus.db) ──► runtime/live_triage.rb / triage/retriage.rb
         │
         ▼
 stevenjohnstone/fuzzkit-triage  (PRIVATE inbox)
@@ -24,6 +24,25 @@ stevenjohnstone/fuzzkit-triage  (PRIVATE inbox)
                                     • One grouped issue linking to individual
                                       `stevenjohnstone/fuzzkit#<N>` permalinks
 ```
+
+## SQLite `corpus.db` Crash Tracking, Live Triage & Retriage
+
+All crashes discovered by `fuzzkit-libafl` are stored directly in the campaign's SQLite WAL database (`corpus.db`) alongside corpus blobs and build provenance, accessed through the WAL-safe [`triage/lib/crash_store.rb`](../triage/lib/crash_store.rb) layer:
+
+- **`builds`**: Registers each compiled fuzzer binary (`binary_sha256`, `fuzzer`, `fuzzkit_commit`, `target_versions`, `created_at`).
+- **`crashes`**: Records every unique `(sha256, fuzzer)` crash with `worker`, `sync_group`, `found_build_id`, `verified_build_id`, `cluster_id`, `exit_signal`, and `state` (`'new'`, `'triaged'`, or `'promoted'`).
+- **`clusters`**: Tracks deduplicated crash signatures (`signature`, `bucket`, `first_build_id`, `last_build_id`, `fixed_build_id`, `smallest_sha256`, `minimized_sha256`, `count`, `status` = `'open'`/`'fixed'`, `sample_output`).
+
+### DB-Backed Live Triage (`runtime/live_triage.rb`)
+During a campaign, [`runtime/live_triage.rb`](../runtime/live_triage.rb) runs as a low-priority sidecar polling `corpus.db` for `crashes WHERE state = 'new'`—no `.seen` marker files and no `afl/*/crashes/id:*` filesystem globbing. For each new crash, it materializes the blob from `blobs`, replays it against the target fuzzer binary, computes its normalized signature via [`triage/signature.sh`](../triage/signature.sh), and updates `crashes` and `clusters` atomically in `corpus.db`.
+
+### DB-Backed Retriage & Zero-Copy Corpus Promotion (`triage/retriage.rb`)
+After rebuilding targets against a fix, run `./campaigns/<name>.rb retriage` (or `ruby triage/retriage.rb --workspace <ws>`):
+- Replays open `crashes`/`clusters` from `corpus.db` against the newly built binaries and registers the new `builds` row.
+- **Zero-copy corpus promotion**: When a crash no longer reproduces, `Triage::CrashStore.promote_fixed_crash!` promotes its existing `blobs.sha256` directly into `entries` (no file copies!) so future fuzzing mutates around the previously crashing region, and marks `clusters.status = 'fixed'` with `fixed_build_id` once all crashes in the cluster are resolved.
+- **Regression detection**: If a previously `'fixed'` cluster reproduces again on a newer build, `record_triage_result` automatically reopens the cluster (`status = 'open'`) and reports it in `reopened_clusters`.
+
+---
 
 ## Why a Private Triage Repo (`fuzzkit-triage`)?
 

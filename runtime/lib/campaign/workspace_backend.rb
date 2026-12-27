@@ -32,6 +32,7 @@ module RubyFuzzer
         gems
         harnesses
         lib
+        engine
         libprismmutator
         oracles
         patches

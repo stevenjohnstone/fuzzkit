@@ -76,7 +76,7 @@ module RubyFuzzer
 
             Subcommands:
               run            Sync, build, start fuzzers, wait on duration timer (if set), and run after_run steps
-              attach         Attach to the running tmux session in the campaign container
+              attach         Attach to the live TUI dashboard in the campaign container
               stop / logs    Stop container (and run after_run steps) or show logs
               ps             List running ruby-fuzzer campaign containers with attach commands
               runs           List hermetic per-run volumes (running and stopped)
@@ -212,7 +212,7 @@ module RubyFuzzer
               meta << "campaign=#{c['campaign_file']}" if c["campaign_file"]
               meta << "ws=#{c['workspace']}" if c["workspace"]
               suffix = meta.empty? ? "" : " [#{meta.join(' ')}]"
-              puts "#{c['name']} (#{c['status']})#{suffix} -> #{RubyFuzzer::Campaign::ContainerRuntime.binary} exec -it #{Shellwords.escape(c['name'])} tmux -2 attach-session -t fuzzer"
+              puts "#{c['name']} (#{c['status']})#{suffix} -> #{RubyFuzzer::Campaign::ContainerRuntime.binary} exec -it #{Shellwords.escape(c['name'])} ruby /ruby-fuzzer/runtime/status.rb"
             end
           end
           return 0
@@ -350,7 +350,8 @@ module RubyFuzzer
             raise RubyFuzzer::Campaign::CampaignError, "Container '#{cname}' is not running (check '#{RubyFuzzer::Campaign.script_cli_prefix(ctx)} ps')"
           end
 
-          exec(*RubyFuzzer::Campaign::ContainerRuntime.exec_cmd(cname, ["tmux", "-2", "attach-session", "-t", "fuzzer"], interactive: true, tty: true))
+          guest_afl = RubyFuzzer::Campaign.guest_path_for(ctx[:ws][:afl_dir], ctx, ws_key: "dir")
+          exec(*RubyFuzzer::Campaign::ContainerRuntime.exec_cmd(cname, ["ruby", "/ruby-fuzzer/runtime/status.rb", guest_afl], interactive: true, tty: true))
         when "stop"
           RubyFuzzer::Campaign.stop_campaign!(ctx, cli_opts: opts, dry_run: opts[:dry_run])
           0
@@ -419,16 +420,7 @@ module RubyFuzzer
           0
         when "monitor"
           port = opts[:port] || opts[:monitor_port] || 8080
-          if ctx[:hermetic] && !RubyFuzzer::Campaign.in_docker?
-            guest_ws = RubyFuzzer::Campaign.guest_path_for(ws[:fuzz_dir], ctx, ws_key: "dir")
-            mon_cmd = ["ruby", "./bin/monitor.rb", guest_ws, "--host", "0.0.0.0", "--port", port.to_s, *extra_args]
-            ports = extra_args.include?("--once") ? [] : ["127.0.0.1:#{port}:#{port}"]
-            RubyFuzzer::Campaign.run_in_container!(ctx, mon_cmd, interactive: true, include_caches: false, ports: ports, dry_run: opts[:dry_run])
-            0
-          else
-            mon_cmd = [RbConfig.ruby, File.join(fuzz_root, "bin", "monitor.rb"), ws[:fuzz_dir], "--port", port.to_s, *extra_args]
-            system(*mon_cmd, chdir: fuzz_root) ? 0 : 1
-          end
+          RubyFuzzer::Campaign::MonitorProxy.run!(ctx, port: port, extra_args: extra_args, dry_run: opts[:dry_run])
         when "exec"
           raise RubyFuzzer::Campaign::CampaignError, "exec requires a command after -- (e.g. exec --run-id ID -- ruby ./bin/queue_health.rb ...)" if extra_args.empty?
 

@@ -13,10 +13,12 @@
 #   ./bin/queue_health.rb tmp/fuzz-mruby --workers mruby-ijon-1,mruby-ijon-2
 #   ./bin/queue_health.rb tmp/fuzz-mruby --json
 
+require "fileutils"
 require "json"
 require "open3"
 require "optparse"
 require "shellwords"
+require "tmpdir"
 
 module QueueHealth
   OUTCOMES = %w[ok runtime_error syntax_error budget_hit alloc_cap skip].freeze
@@ -128,9 +130,84 @@ module QueueHealth
       @opts = opts
     end
 
+    SQLITE_WORKERS_PY = <<~PY
+      import json, sqlite3, sys
+      conn = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True)
+      workers = [
+          r[0]
+          for r in conn.execute(
+              "SELECT DISTINCT worker FROM entries ORDER BY worker ASC"
+          )
+      ]
+      conn.close()
+      print(json.dumps(workers))
+    PY
+
+    SQLITE_ENTRIES_PY = <<~PY
+      import json, sqlite3, sys
+      db_path, worker_id = sys.argv[1], sys.argv[2]
+      conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+      conn.row_factory = sqlite3.Row
+      rows = [
+          dict(r)
+          for r in conn.execute(
+              """
+              SELECT MIN(e.id) AS id,
+                     lower(hex(b.sha256)) AS sha256_hex,
+                     MIN(e.worker) AS worker,
+                     MIN(e.sync_group) AS sync_group,
+                     MIN(e.parent_id) AS parent_id,
+                     MIN(e.created_at) AS created_at,
+                     b.len AS len
+              FROM blobs b
+              JOIN entries e ON e.sha256 = b.sha256
+              WHERE e.worker = ?
+              GROUP BY b.sha256
+              ORDER BY MIN(e.id) ASC
+              """,
+              (worker_id,),
+          )
+      ]
+      conn.close()
+      print(json.dumps(rows))
+    PY
+
+    SQLITE_MATERIALIZE_PY = <<~PY
+      import json, os, sqlite3, sys
+      db_path, out_dir = sys.argv[1], sys.argv[2]
+      plan = json.load(sys.stdin)
+      os.makedirs(out_dir, exist_ok=True)
+      conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+      written = []
+      for item in plan:
+          sha = bytes.fromhex(item["sha256_hex"])
+          row = conn.execute("SELECT data FROM blobs WHERE sha256 = ?", (sha,)).fetchone()
+          if row is None:
+              continue
+          dest = os.path.join(out_dir, item["filename"])
+          with open(dest, "wb") as f:
+              f.write(row[0])
+          written.append(dest)
+      conn.close()
+      print(json.dumps(written))
+    PY
+
+    def corpus_db_path
+      return @workspace if File.file?(@workspace) && @workspace.end_with?(".db")
+
+      candidate = File.join(@workspace, "corpus.db")
+      File.file?(candidate) ? candidate : nil
+    end
+
     def load_worker_profiles
-      topo_path = File.join(@workspace, "snapshot", "topology.json")
-      return {} unless File.file?(topo_path)
+      candidates = [
+        File.join(@workspace, "build", "topology.resolved.json"),
+        File.join(@workspace, "snapshot", "topology.resolved.json"),
+        File.join(@workspace, "snapshot", "topology.json"),
+        File.join(@workspace, "bin", "topology.json")
+      ]
+      topo_path = candidates.find { |p| File.file?(p) }
+      return {} unless topo_path
 
       data = JSON.parse(File.read(topo_path))
       workers = data["workers"] || []
@@ -148,11 +225,11 @@ module QueueHealth
 
     def discover_queues
       if File.directory?(File.join(@workspace, "queue"))
-        return [{ id: File.basename(@workspace), dir: File.join(@workspace, "queue"), profile: "direct" }]
+        return [{ id: File.basename(@workspace), dir: File.join(@workspace, "queue"), source: :dir, profile: "direct" }]
       end
 
-      if Dir.glob(File.join(@workspace, "id:*")).any?
-        return [{ id: File.basename(File.dirname(@workspace)), dir: @workspace, profile: "direct" }]
+      if Dir.exist?(@workspace) && Dir.glob(File.join(@workspace, "id:*")).any?
+        return [{ id: File.basename(File.dirname(@workspace)), dir: @workspace, source: :dir, profile: "direct" }]
       end
 
       profiles = load_worker_profiles
@@ -167,10 +244,72 @@ module QueueHealth
         queues << {
           id: wid,
           dir: qdir,
+          source: :dir,
           profile: profiles[wid] || "unknown"
         }
       end
+
+      if queues.empty? && (db_path = corpus_db_path)
+        out, err, status = Open3.capture3("python3", "-c", SQLITE_WORKERS_PY, db_path)
+        raise "Failed to read workers from #{db_path}: #{err.strip}" unless status.success?
+
+        JSON.parse(out).each do |wid|
+          next if @opts[:workers] && !@opts[:workers].include?(wid)
+
+          queues << {
+            id: wid,
+            dir: nil,
+            db_path: db_path,
+            source: :sqlite,
+            profile: profiles[wid] || "unknown"
+          }
+        end
+      end
+
       queues
+    end
+
+    def select_sqlite_entries(db_path, worker_id)
+      out, err, status = Open3.capture3("python3", "-c", SQLITE_ENTRIES_PY, db_path, worker_id.to_s)
+      raise "Failed to read entries for #{worker_id} from #{db_path}: #{err.strip}" unless status.success?
+
+      entries = JSON.parse(out)
+      if @opts[:mutated_only] || @opts[:own_only]
+        entries = entries.reject { |e| e["parent_id"].nil? }
+      end
+      if @opts[:sample] && entries.size > @opts[:sample]
+        rng = Random.new(@opts[:seed])
+        entries = entries.sample(@opts[:sample], random: rng).sort_by { |e| e["id"].to_i }
+      end
+      entries
+    end
+
+    def materialize_sqlite_entries(db_path, entries, out_dir)
+      FileUtils.mkdir_p(out_dir)
+      return [] if entries.empty?
+
+      plan = entries.map do |e|
+        {
+          "sha256_hex" => e["sha256_hex"],
+          "filename" => format("id:%06d,sha:%s", e["id"].to_i, e["sha256_hex"].to_s[0, 16])
+        }
+      end
+      out, err, status = Open3.capture3(
+        "python3", "-c", SQLITE_MATERIALIZE_PY,
+        db_path, out_dir,
+        stdin_data: JSON.generate(plan)
+      )
+      raise "Failed to materialize entries from #{db_path}: #{err.strip}" unless status.success?
+
+      JSON.parse(out)
+    end
+
+    def make_stage_dir
+      if use_docker? && @workspace.start_with?("#{@repo_root}/") && Dir.exist?(@workspace)
+        Dir.mktmpdir(".queue_health_sqlite_", @workspace)
+      else
+        Dir.mktmpdir("queue_health_sqlite_")
+      end
     end
 
     def select_files(queue_dir)
@@ -484,17 +623,31 @@ module QueueHealth
       end
 
       probe_bin = runner.ensure_probe_binary!
-      files_by_worker = {}
-      all_files = []
-      queues.each do |q|
-        files = runner.select_files(q[:dir])
-        files_by_worker[q[:id]] = files
-        all_files.concat(files)
+      stage_root = queues.any? { |q| q[:source] == :sqlite } ? runner.make_stage_dir : nil
+      begin
+        files_by_worker = {}
+        all_files = []
+        resolved_queues = queues.map do |q|
+          if q[:source] == :sqlite
+            wdir = File.join(stage_root, q[:id].gsub(/[^A-Za-z0-9_.-]/, "_"))
+            entries = runner.select_sqlite_entries(q[:db_path], q[:id])
+            files = runner.materialize_sqlite_entries(q[:db_path], entries, wdir)
+            q = q.merge(dir: wdir)
+          else
+            files = runner.select_files(q[:dir])
+          end
+          files_by_worker[q[:id]] = files
+          all_files.concat(files)
+          q
+        end
+
+        all_records = runner.trace_files(probe_bin, all_files)
+      ensure
+        FileUtils.rm_rf(stage_root) if stage_root
       end
 
-      all_records = runner.trace_files(probe_bin, all_files)
       by_worker_records = Hash.new { |h, k| h[k] = [] }
-      queues.each do |q|
+      resolved_queues.each do |q|
         prefix = "#{q[:dir]}/"
         exec_prefix = "/work/#{prefix.delete_prefix("#{repo_root}/")}"
         all_records.each do |rec|
@@ -505,7 +658,7 @@ module QueueHealth
         end
       end
 
-      worker_rows = queues.map do |q|
+      worker_rows = resolved_queues.map do |q|
         recs = by_worker_records[q[:id]]
         {
           id: q[:id],

@@ -65,7 +65,7 @@ RUN grep -qF '#define MAP_SIZE_IJON_MAP 65536' /AFLplusplus/include/config.h \
 # Install a stable Ruby release for running the framework and prebuilding
 # /opt/ruby-afl/{nosan,asan}. Built with ccache clang + config.cache so the
 # prebuilt nosan static tree reuses autoconf results and compiled objects.
-ARG RUBY_VERSION=4.0.1
+ARG RUBY_VERSION=4.1.0
 ENV RUBY_ORACLE_DIR=/opt/ruby
 RUN --mount=type=cache,id=fuzzkit-ccache-${TARGETARCH},target=/ccache \
     RUBY_MINOR="$(printf '%s' "${RUBY_VERSION}" | cut -d. -f1,2)" \
@@ -111,10 +111,21 @@ RUN --mount=type=cache,id=fuzzkit-ccache-${TARGETARCH},target=/ccache \
        /tmp/build_prebuilt_rubies.sh /opt/ruby /opt/ruby-afl \
     && rm -f /tmp/build_prebuilt_rubies.sh
 
+FROM base AS libafl-engine
+ARG TARGETARCH
+COPY engine/libafl /tmp/libafl
+RUN --mount=type=cache,id=fuzzkit-cargo-${TARGETARCH},target=/root/.cargo/registry \
+    --mount=type=cache,id=fuzzkit-libafl-target-${TARGETARCH},target=/tmp/libafl-target \
+    cd /tmp/libafl \
+    && HOME=/root CARGO_TARGET_DIR=/tmp/libafl-target cargo build --release \
+    && install -m 0755 /tmp/libafl-target/release/fuzzkit-libafl /usr/local/bin/fuzzkit-libafl \
+    && rm -rf /tmp/libafl
+
 FROM base
 COPY --from=ruby-afl-nosan /opt/ruby-afl/src /opt/ruby-afl/src
 COPY --from=ruby-afl-nosan /opt/ruby-afl/nosan /opt/ruby-afl/nosan
 COPY --from=ruby-afl-asan /opt/ruby-afl/asan /opt/ruby-afl/asan
+COPY --from=libafl-engine /usr/local/bin/fuzzkit-libafl /usr/local/bin/fuzzkit-libafl
 RUN rm -f /opt/ruby/.config.cache
 
 # Bake the ruby-fuzzer framework into /opt/ruby-fuzzer and install the standalone
@@ -130,6 +141,7 @@ COPY --chown=$USERNAME:$USERNAME report /opt/ruby-fuzzer/report
 COPY --chown=$USERNAME:$USERNAME tools /opt/ruby-fuzzer/tools
 COPY --chown=$USERNAME:$USERNAME harnesses /opt/ruby-fuzzer/harnesses
 COPY --chown=$USERNAME:$USERNAME oracles /opt/ruby-fuzzer/oracles
+COPY --chown=$USERNAME:$USERNAME engine /opt/ruby-fuzzer/engine
 COPY --chown=$USERNAME:$USERNAME gems/fuzzkit /opt/ruby-fuzzer/gems/fuzzkit
 RUN mkdir -p /opt/ruby-fuzzer/tmp && chown -R $USERNAME:$USERNAME /opt/ruby-fuzzer \
     && cd /opt/ruby-fuzzer/gems/fuzzkit \

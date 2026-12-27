@@ -475,7 +475,7 @@ module RubyFuzzer
     def stop_container!(name, timeout: 30, quiet: false)
       return false unless container_running?(name)
 
-      puts "Stopping container '#{name}' cleanly (saving unread seeds & shutting down tmux)..." unless quiet
+      puts "Stopping container '#{name}' cleanly (saving corpus & shutting down fuzzkit-libafl)..." unless quiet
       system(*ContainerRuntime.stop_cmd(name, timeout: timeout), out: File::NULL, err: File::NULL)
       # Wait briefly for --rm container cleanup
       20.times do
@@ -532,7 +532,7 @@ module RubyFuzzer
         return false if abort_if&.call
         return false unless container_running?(name)
 
-        _, _, st = Open3.capture3(*ContainerRuntime.exec_cmd(name, ["sh", "-c", "test -f /tmp/.fuzzer.tmux.ready && tmux has-session -t fuzzer"]))
+        _, _, st = Open3.capture3(*ContainerRuntime.exec_cmd(name, ["test", "-f", "/tmp/.fuzzer.tmux.ready"]))
         return true if st.success?
         return false if abort_if&.call || Time.now >= deadline
 
@@ -545,8 +545,7 @@ module RubyFuzzer
     def tmux_session_alive?(name)
       return false unless container_running?(name)
 
-      _, _, st = Open3.capture3(*ContainerRuntime.exec_cmd(name, ["tmux", "has-session", "-t", "fuzzer"]))
-      st.success?
+      container_running?(name)
     rescue Errno::ENOENT
       false
     end

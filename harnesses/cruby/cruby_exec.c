@@ -35,6 +35,9 @@
 #include <sys/time.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <sys/prctl.h>
+#endif
 
 #include "ruby.h"
 #include "seccomp_sandbox.h"
@@ -674,6 +677,7 @@ run_jit_diff_child(const char *code, size_t code_len, int jit_mode,
 {
   int pfd[2];
   if (pipe(pfd) != 0) return 1;
+  pid_t parent_pid = getpid();
   pid_t cpid = fork();
   if (cpid < 0) {
     close(pfd[0]);
@@ -681,6 +685,10 @@ run_jit_diff_child(const char *code, size_t code_len, int jit_mode,
     return 1;
   }
   if (cpid == 0) {
+#ifdef __linux__
+    (void)prctl(PR_SET_PDEATHSIG, SIGKILL);
+    if (getppid() != parent_pid) _exit(1);
+#endif
     close(pfd[0]);
 #ifdef RUBY_FUZZ_OP_BUDGET
     rb_thread_atfork();
@@ -952,7 +960,10 @@ main(int argc, char **argv)
   }
 #endif
 
-  /* Built-in C-level Regexp timeout backstop (50ms), deterministic PRNG seed, and optional GC compaction.
+  /* Deterministic PRNG seed and optional GC compaction.
+   * Do NOT set Regexp.timeout here: a wall-clock Regexp.timeout (e.g. 50ms) raises Regexp::TimeoutError
+   * nondeterministically across runs/forks, causing thousands of differing edges in AFL++ var_byte_count
+   * and false-positive jit_diff mismatches; let AFL++'s fixed -t + AFL_IGNORE_TIMEOUTS=1 drop backtracking.
    * Drop arch-specific .so directories from $LOAD_PATH BEFORE preloading encodings and stdlib extensions:
    * CRuby's search_required() checks $LOAD_PATH for .so files BEFORE vm->static_ext_inits, so keeping
    * /usr/local/lib/ruby/<ver>/<arch> on $LOAD_PATH would dlopen() the container's uninstrumented .so files
@@ -963,11 +974,11 @@ main(int argc, char **argv)
     int preload_state = 0;
     rb_eval_string_protect(
         verbose
-            ? "Regexp.timeout = 0.05; srand(0); "
+            ? "srand(0); "
               "$LOAD_PATH.reject! { |p| File.exist?(File.join(p, 'stringio.so')) || File.exist?(File.join(p, 'enc')) }; "
               "Encoding.name_list.each { |n| begin; Encoding.find(n); rescue Exception; end }; "
               "%w[stringio strscan objspace ripper json zlib date coverage psych openssl digest digest/sha2 digest/md5 digest/rmd160 digest/blake3 digest/bubblebabble digest/crc32 cgi/escape erb/escape continuation pathname].each { |l| begin; require l; rescue Exception; end }"
-            : "Regexp.timeout = 0.05; srand(0); Thread.report_on_exception = false; "
+            : "srand(0); Thread.report_on_exception = false; "
               "$LOAD_PATH.reject! { |p| File.exist?(File.join(p, 'stringio.so')) || File.exist?(File.join(p, 'enc')) }; "
               "Encoding.name_list.each { |n| begin; Encoding.find(n); rescue Exception; end }; "
               "%w[stringio strscan objspace ripper json zlib date coverage psych openssl digest digest/sha2 digest/md5 digest/rmd160 digest/blake3 digest/bubblebabble digest/crc32 cgi/escape erb/escape continuation pathname].each { |l| begin; require l; rescue Exception; end }",
@@ -1082,8 +1093,11 @@ main(int argc, char **argv)
         "  def self.canon(val, depth = 0)\n"
         "    return '<d>' if depth > 3\n"
         "    cls = CLS_M.bind_call(val)\n"
-        "    if cls == NilClass || cls == TrueClass || cls == FalseClass || cls == Integer\n"
+        "    if cls == NilClass || cls == TrueClass || cls == FalseClass\n"
         "      \"#{cls}:#{val.inspect}\"\n"
+        "    elsif cls == Integer\n"
+        "      bl = val.bit_length\n"
+        "      bl > 10000 ? \"Integer:big(#{val < 0 ? '-' : '+'}#{bl},#{(val & 0xffffffff).to_s(16)})\" : \"Integer:#{val.inspect}\"\n"
         "    elsif cls == Symbol\n"
         "      \"Symbol:#{val.inspect.b.gsub(ADDR_RE, '0xA')}\"\n"
         "    elsif cls == Float\n"
@@ -1099,6 +1113,8 @@ main(int argc, char **argv)
         "      s = (val.inspect.b rescue cls.name.to_s.b).gsub(ADDR_RE, '0xA')\n"
         "      \"#{cls}:#{s.byteslice(0, 48).inspect}\"\n"
         "    end\n"
+        "  rescue NoMemoryError\n"
+        "    raise\n"
         "  rescue Exception => e\n"
         "    \"CERR:#{e.class}\"\n"
         "  end\n"

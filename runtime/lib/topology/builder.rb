@@ -1743,10 +1743,40 @@ module RubyFuzzer
         tasks << -> { build_prism_mutator!(plan: plan, fuzz_root: fuzz_root, build_dir: build_dir, pool: pool, sub_jobs: sub_jobs) }
       end
 
+      workers_list = plan["workers"].is_a?(Hash) ? plan["workers"].values : Array(plan["workers"])
+      requested_plugins = workers_list.filter_map do |w|
+        next unless w.is_a?(Hash) && w["gen_plugin"] && !w["gen_plugin"].to_s.empty?
+
+        File.basename(w["gen_plugin"].to_s)
+      end.uniq
+      unless requested_plugins.empty?
+        tasks << -> { build_gen_plugins!(requested_plugins, fuzz_root: fuzz_root, build_dir: build_dir) }
+      end
+
       pool.parallel_map(tasks, max_threads: tasks.size, &:call)
 
       write_json_atomic(File.join(build_dir, "topology.resolved.json"), plan)
       plan
+    end
+
+    def build_gen_plugins!(requested_plugins, fuzz_root:, build_dir:)
+      plugin_sources = Dir.glob(File.join(fuzz_root, "harnesses", "**", "*_plugin.c"))
+      requested_plugins.each do |plugin_so|
+        out_so = File.join(build_dir, plugin_so)
+        stem = File.basename(plugin_so, ".so").sub(/\Alib/, "").sub(/_?gen\z/, "")
+        candidates = [
+          "#{stem}_gen_plugin.c",
+          "#{stem}_plugin.c"
+        ]
+        src_c = plugin_sources.find { |p| candidates.include?(File.basename(p)) }
+        if src_c
+          puts "[gen_plugin] Compiling #{plugin_so} from #{src_c}"
+          system("cc", "-O2", "-shared", "-fPIC", src_c, "-o", out_so) ||
+            raise(TopologyError, "Failed to build #{out_so} from #{src_c}")
+        elsif !File.file?(out_so)
+          raise(TopologyError, "gen_plugin '#{plugin_so}' not found (searched harnesses/**/*_plugin.c for #{candidates.join(', ')})")
+        end
+      end
     end
   end
 end

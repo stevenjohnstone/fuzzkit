@@ -3,27 +3,27 @@ title: "fuzzkit :: Guided, Structure-Aware & Differential Fuzzing for Ruby"
 banner: "fuzzkit  ::  Guided, Structure-Aware, and Differential Fuzzing for Ruby"
 repo: "https://github.com/stevenjohnstone/fuzzkit"
 repo_label: "github.com/stevenjohnstone/fuzzkit"
-stack: "AFL++, Prism, ASan/UBSan, custom AST mutators, differential oracles"
+stack: "LibAFL, AFL++ LLVM, SQLite WAL, Prism, ASan/UBSan, C gen_render plugins, differential oracles"
 ---
 
 ## 0x01 - Motivation & Public Findings Ledger {#s01}
 
 Unit tests only check inputs anticipated ahead of time; guided fuzzing explores millions of inputs per minute, steering itself toward untested code paths and edge cases automatically. Beneath Ruby's syntax sits a lot of C and Rust: hand-written parsers, bytecode compilers, garbage collectors, regex engines, and native extensions for XML, YAML, JSON, HTTP, and ZIP. A single unchecked corner case in any of those layers can mean a crash, a hang, or two parsers quietly disagreeing on the same payload.
 
-`fuzzkit` pairs **[AFL++](https://aflplus.plus/)** ([Fioraldi et al., WOOT 2020](https://www.usenix.org/conference/woot20/presentation/fioraldi)) with **[Prism](https://github.com/ruby/prism)** and **differential oracles** to exercise Ruby gems, C extensions, and the Ruby language toolchain. During development it turned up **258 distinct publicly reported bugs (206 fixed)** across 13 projects (often batched into grouped upstream issues to avoid tracker spam):
+`fuzzkit` pairs **[LibAFL](https://github.com/AFLplusplus/LibAFL)** (`fuzzkit-libafl`) and **[AFL++](https://aflplus.plus/) LLVM instrumentation** ([Fioraldi et al., WOOT 2020](https://www.usenix.org/conference/woot20/presentation/fioraldi)) with **[Prism](https://github.com/ruby/prism)** and **differential oracles** to exercise Ruby gems, C extensions, and the Ruby language toolchain. During development it turned up **258 distinct publicly reported bugs (209 fixed)** across 13 projects (often batched into grouped upstream issues to avoid tracker spam):
 
 ```ledger
 TARGET                                       BUGS    FIXED   RESOLUTION
 ----------------------------------------------------------------------------
 ruby/prism         (default Ruby parser)       141     141   [##########] 100%
-CRuby              (parse.y, compiler, VM)      35      27   [########..]  77%
+CRuby              (parse.y, compiler, VM)      35      30   [#########.]  86%
 mruby/mruby        (embedded Ruby VM)           26      26   [##########] 100%
 ruby/psych         (YAML parser/emitter)        20       2   [#.........]  10%
 tenderlove/zruby   (Zig Ruby 4.1 VM)            18       6   [###.......]  33%
 ecosystem gems     (rubyzip, nokogiri, uri,     18       4   [##........]  22%
                     json, rack, ox)
 ----------------------------------------------------------------------------
-TOTAL PUBLIC                                   258     206   [########..]  80%
+TOTAL PUBLIC                                   258     209   [########..]  81%
 ```
 
 ```ledger
@@ -68,7 +68,7 @@ There are really **two distinct fuzzing problems** happening here, and they call
    input   : data formats (JSON, XML, YAML, ZIP, HTTP, URI, MIME, HTML)
    problem : need coverage across BOTH Ruby + C code, plus valid structure
    tools   : :ruby_afl shared map, differential oracles ([0x04](#s04)), BytecodeVM ([0x05](#s05)),
-             hybrid gen->raw islands via the Campaign DSL ([0x06](#s06))
+             in-process C gen_render plugins + LLMP via the Campaign DSL ([0x06](#s06))
 ```
 
 ## 0x02 - How Guided Fuzzing Escapes Brute Force {#s02}
@@ -77,9 +77,9 @@ Blind random fuzzing hits an exponential wall almost immediately: guessing a sin
 
 **[Act 1] Branch coverage:** Every branch flips a bit in a shared coverage map. The instant a mutation reaches a new line, the fuzzer keeps it in the queue and mutates *from* that winner, climbing one byte at a time instead of guessing all five together.
 
-**[Act 2] CmpLog operand interception:** Coverage alone stalls when a single `==` or `memcmp` hides 64 bits behind two edges (true/false). [AFL++ CmpLog](https://github.com/AFLplusplus/AFLplusplus/blob/stable/instrumentation/README.cmplog.md), built on **REDQUEEN** ([Aschermann et al., NDSS 2019](https://www.ndss-symposium.org/ndss-paper/redqueen-fuzzing-with-input-to-state-correspondence/)), hooks comparisons, records both operands, and splices the expected value straight into the input.
+**[Act 2] CmpLog operand interception:** Coverage alone stalls when a single `==` or `memcmp` hides 64 bits behind two edges (true/false). [AFL++ CmpLog](https://github.com/AFLplusplus/AFLplusplus/blob/stable/instrumentation/README.cmplog.md), built on **REDQUEEN** ([Aschermann et al., NDSS 2019](https://www.ndss-symposium.org/ndss-paper/redqueen-fuzzing-with-input-to-state-correspondence/)), hooks comparisons, records both operands, and lets `fuzzkit-libafl`'s `CmpLogStage` (with bounded Redqueen colorization) splice the expected value straight into the input.
 
-**[Act 3] IJON state feedback:** Inside a loop whose branches are already 100% covered (such as a maze interpreter, state machine, or timing oracle), **IJON** ([Aschermann et al., IEEE S&P 2020](https://ieeexplore.ieee.org/document/9152719)) lets a one-line annotation (`FuzzKit.ijon_set(x, y)`) expose new *data states* directly to AFL++ as coverage feedback.
+**[Act 3] IJON state feedback:** Inside a loop whose branches are already 100% covered (such as a maze interpreter, state machine, or timing oracle), **IJON** ([Aschermann et al., IEEE S&P 2020](https://ieeexplore.ieee.org/document/9152719)) lets a one-line annotation (`FuzzKit.ijon_set(x, y)`) expose new *data states* directly to the fuzzer as coverage feedback.
 
 {{widget: animations/fuzzer_guidance.html | [FIG 01] coverage vs. cmplog vs. ijon | interactive · switch acts inside | 470}}
 
@@ -89,11 +89,11 @@ Those three mechanisms carry you a long way on small binary formats, but the sta
 
 Branch coverage alone is not enough when the target is a Ruby compiler or VM: roughly **95% of raw byte mutations produce a `SyntaxError`**. The parser rejects them on byte 1, so the compiler, bytecode VM, and garbage collector barely get exercised.
 
-`libprismmutator` embeds Ruby's C parser (**Prism**) directly inside AFL++ as a custom mutator. It parses the input into an indexed AST, picks a node or token span, and applies a syntax-preserving rewrite: flipping operators, toggling matched delimiters, chaining type-matched stdlib calls, splicing subtrees from donor inputs, injecting `GC.start` torture calls, or shrinking redundant subtrees.
+`libprismmutator` embeds Ruby's C parser (**Prism**) directly inside `fuzzkit-libafl` as a custom mutator (with typed `PmMeta` AST state transported natively over LLMP). It parses the input into an indexed AST, picks a node or token span, and applies a syntax-preserving rewrite: flipping operators, toggling matched delimiters, chaining type-matched stdlib calls, splicing subtrees from donor inputs, injecting `GC.start` torture calls, or shrinking redundant subtrees.
 
 You might wonder why we did not simply reuse OSS-Fuzz's existing structured fuzzer for `mruby` ([ruby.proto](https://github.com/mruby/mruby/blob/master/oss-fuzz/ruby.proto) + [proto_to_ruby.cpp](https://github.com/mruby/mruby/blob/master/oss-fuzz/proto_to_ruby.cpp)). Inspecting `ruby.proto` shows the problem with hand-written language grammars: it covers only **5 statement kinds** and **4 hardcoded classes** (`Array`, `Math`, `Time`, `ObjectSpace.count_objects`), strips all non-alphanumeric characters from strings, cannot express `def`, `class`, `super`, blocks/`yield`, `rescue`/`ensure`, loops, `Regexp`, heredocs, or `GC`, and cannot ingest real `.rb` seeds at all. None of the 26 `mruby` bugs we found (including the 5 published security advisories) can even be represented in `ruby.proto`.
 
-Below is a single 6-line Ruby seed stepping through 20 consecutive AST mutations in `libprismmutator` (every intermediate state parses cleanly in Prism). Switch to **[2] prism ast + havoc** to watch error-tolerant Prism heal havoc-broken spans and keep mutating, **[3] byte havoc** to see AFL++'s standard byte mutator break the same seed on step 1, or **[4] mruby proto** to see the narrow subset a hand-written protobuf grammar can reach.
+Below is a single 6-line Ruby seed stepping through 20 consecutive AST mutations in `libprismmutator` (every intermediate state parses cleanly in Prism). Switch to **[2] prism ast + havoc** to watch error-tolerant Prism heal havoc-broken spans and keep mutating, **[3] byte havoc** to see standard havoc byte mutation break the same seed on step 1, or **[4] mruby proto** to see the narrow subset a hand-written protobuf grammar can reach.
 
 {{widget: animations/prism_mutator.html | [FIG 02] prism ast / prism ast + havoc / byte havoc / mruby proto | [1-4]: mode · space: pause · ←/→: step | 525}}
 
@@ -147,91 +147,83 @@ Run the same generated Ruby program under two configurations of the same VM (int
 
 **Examples:** [ruby/prism#4444](https://github.com/ruby/prism/issues/4444) (SWAR fast path diverging from NEON on the exact same input), [ruby/json#1175](https://github.com/ruby/json/issues/1175) (extreme negative exponent overflowing to `Infinity` across parser paths).
 
-> **[NOTE]** Because AFL++ shares one coverage map across the harness and every participating parser, whenever one implementation enters an obscure error-recovery branch that the oracle rejects, coverage steers the fuzzer straight into the input family where they diverge.
+> **[NOTE]** Because AFL++'s LLVM instrumentation shares one coverage map across the harness and every participating parser, whenever one implementation enters an obscure error-recovery branch that the oracle rejects, coverage steers `fuzzkit-libafl` straight into the input family where they diverge.
 
 ## 0x05 - Structure-Aware BytecodeVM {#s05}
 
-When fuzzing a format parser directly (XML, HTML/DOM, JSON, CBOR, ZIP, or tar archives), AFL++ only knows how to apply raw byte mutations (bitflips, arithmetic, havoc, splicing). Flipping bytes directly inside an XML document breaks closing tags almost every time, trapping the fuzzer in early syntax errors.
+When fuzzing a format parser directly (XML, HTML/DOM, JSON, CBOR, ZIP, or tar archives), a raw-byte fuzzer only knows how to apply raw byte mutations (bitflips, arithmetic, havoc, splicing). Flipping bytes directly inside an XML document breaks closing tags almost every time, trapping the fuzzer in early syntax errors.
 
-`BytecodeVM` flips the problem around. Instead of mutating the XML text, AFL++ mutates a compact **stream of VM opcodes**. The harness decodes each byte pair into structured builder operations (`OPEN_TAG`, `ADD_ATTR`, `PI_NODE`, `CDATA`, `ENTITY`, `CLOSE_TAG`) and auto-closes any open stack frames at EOF. A single 1-byte flip in AFL++ now transforms one valid, deeply nested document into another, so every standard AFL++ mutation strategy produces 100% well-formed adversarial inputs.
+`BytecodeVM` flips the problem around. Instead of mutating the XML text, `fuzzkit-libafl` mutates a compact **stream of VM opcodes**. The harness decodes each byte pair into structured builder operations (`OPEN_TAG`, `ADD_ATTR`, `PI_NODE`, `CDATA`, `ENTITY`, `CLOSE_TAG`) and auto-closes any open stack frames at EOF. A single 1-byte flip now transforms one valid, deeply nested document into another, so every standard mutation strategy produces 100% well-formed adversarial inputs.
 
-{{widget: animations/bytecode_vm.html | [FIG 03] BytecodeVM :: raw AFL++ bytes → valid XML | [m]: toggle 1-byte flip · space: pause | 410}}
+{{widget: animations/bytecode_vm.html | [FIG 03] BytecodeVM :: raw fuzzer bytes → valid XML | [m]: toggle 1-byte flip · space: pause | 410}}
 
 **Prior art:** Mapping raw fuzzer bytes to structured builders builds on a strong lineage: LLVM's [FuzzedDataProvider](https://github.com/llvm/llvm-project/blob/main/compiler-rt/include/fuzzer/FuzzedDataProvider.h), Hypothesis's Conjecture choice-sequence engine ([MacIver & Donaldson, ECOOP 2020](https://drops.dagstuhl.de/entities/document/10.4230/LIPIcs.ECOOP.2020.13)), Rust's `arbitrary` / [wasm-smith](https://github.com/bytecodealliance/wasm-tools/tree/main/crates/wasm-smith), and Google's [libprotobuf-mutator](https://github.com/google/libprotobuf-mutator).
 
-> **[WHAT'S NEW HERE]** Three pieces make this pattern especially effective in `ruby-fuzzer`: (1) the Ruby `BytecodeVM` and the target C extension share a single AFL++ coverage map, so C parser branches steer the opcode stream directly; (2) AFL++ FrameShift keeps opcode framing intact when bytes are inserted or deleted; and (3) a live bridge ([0x06](#s06)) feeds materialized documents into a raw-byte AFL++ island, combining deep valid structure with raw framing and encoding corruption in the same run.
+> **[WHAT'S NEW HERE]** Three pieces make this pattern especially effective in `fuzzkit`: (1) native C `gen_render` shared-library plugins (`lib*_gen.so`, loaded via `dlopen` in `fuzzkit-libafl`'s `BytecodePluginMutator`) render structured formats at C speed with zero Ruby interpreter overhead; (2) the target Ruby code and C extension share a single AFL++ coverage map, so C parser branches steer the opcode stream directly; and (3) zero-copy LLMP shared memory ([0x06](#s06)) broadcasts materialized documents directly to raw-byte workers in the same sync group, combining deep valid structure with raw framing and encoding corruption in the same run.
 
 ## 0x06 - The Campaign DSL {#s06}
 
-Running a serious fuzzing fleet by hand quickly turns into a pile of brittle shell scripts: building multiple sanitizer/CmpLog/IJON binaries, generating and filtering seed corpora, launching a dozen AFL++ workers with different power schedules, bridging generator queues into raw-byte workers, and collecting triage reports afterwards.
+Running a serious fuzzing fleet by hand quickly turns into a pile of brittle shell scripts: building multiple sanitizer/CmpLog/IJON binaries, generating and filtering seed corpora, launching a dozen workers with different schedules, wiring up generator sync, and collecting triage reports afterwards.
 
-`ruby-fuzzer` replaces that glue with a declarative Ruby **Campaign DSL**. Each campaign is a single executable script that compiles into a validated Topology IR and drives the entire lifecycle (`validate`, `build`, `run`, `attach`, `stats`, `report`, `inspect`). A campaign declares five things:
+`fuzzkit` replaces that glue with a declarative Ruby **Campaign DSL**. Each campaign is a single executable script that compiles into a validated Topology IR and drives the entire lifecycle (`validate`, `build`, `run`, `attach`, `monitor`, `stats`, `report`, `inspect`). A campaign declares five things:
 
 **1. Sources & Fuzzer Matrix (`ruby`, `gem_source`, `fuzzer`):** Pin target repos/commits and declare the binary variants you want compiled: fast unsanitized, CmpLog, IJON, ASan, UBSan, or alternate C paths (e.g. SIMD vs. scalar).
 
 **2. Seed Generators (`corpus_generator`):** Run a Ruby seed script inside the container and filter seeds with `:self_pass` so every worker starts from inputs that cleanly pass its own harness.
 
-**3. Sync-Group Islands (`sync_group`):** Partition workers into separate AFL++ sync directories when they speak different input formats (e.g. BytecodeVM opcodes vs. raw JSON) or different size caps (`<= 256 B` fast exploration vs. `<= 8 KiB` sanitized runs).
+**3. Sync Groups, SQLite WAL & Distributed LLMP (`sync_group`):** Group cooperating workers over zero-copy LLMP shared memory and a single SQLite WAL `corpus.db` (`blobs`, `builds`, `entries`, `crashes`, `clusters`, `worker_stats`, `stats_history` with SHA-256 and `(build_id, trace_hash)` deduplication). Scale across machines by linking brokers over TCP via `--peer-broker <host:port>` (`llmp_bind_public`), or partition separate size-capped funnel islands with `peer_import`.
 
-**4. Bridges & Funnels (`bridge`, `foreign_sync`, `peer_import`):** Connect islands explicitly. A `bridge` worker materializes and deduplicates bytecode queue items into raw documents exported to an AFL++ `-F` foreign-sync directory; `peer_import` funnels small winners one-way into a deeper island without backflow.
+**4. In-Process C `gen_render` Plugins (`gen_plugin`):** Attach any of the 14 native C `gen_render` shared libraries (`harnesses/*/*_plugin.c` → `lib*_gen.so`, auto-built by `bin/topology.rb build`) to generator workers across all 15 hybrid campaigns. `fuzzkit-libafl` mutates `BytecodeMeta` in Rust, renders structured documents in-process, executes the target binary directly, and broadcasts rendered inputs over LLMP to raw-byte workers—with no Ruby bridge daemon or separate sync group.
 
-**5. Workers & Post-Run Hooks (`worker`, `after_run`):** Assign each worker a binary, AFL++ role/schedule, dictionary, memory limit, and environment, then trigger automated crash triage, minimization, and HTML reporting when the run ends.
+**5. Workers, Stages & Post-Run Hooks (`worker`, `after_run`):** Assign each worker a binary, schedule, dictionary, memory limit, and environment (`FastCalibrationStage` with `FUZZ_MAX_UNSTABLE_FRAC` quarantine, `TrimStage`, `CmpLogStage` + bounded Redqueen, and `GeneralizationStage` + Grimoire run automatically), then trigger automated crash triage, minimization, and HTML reporting when the run ends.
 
 ```ruby
-# Example: hybrid BytecodeVM + raw-byte JSON campaign (condensed)
+# Example: hybrid C gen_render plugin + raw-byte JSON campaign (condensed)
 FuzzKit.campaign "json_hybrid" do
   after_run { report }
 
   ruby       :cruby, dir: "/opt/ruby"
   gem_source :json,  repo: "https://github.com/ruby/json.git"
 
-  fuzzer "fuzz.json_gen.fast", harness: "harnesses/json_gen/harness.rb"
   fuzzer "fuzz.json.fast",     harness: "harnesses/json/harness.rb"
   fuzzer "fuzz.json.cmplog",   harness: "harnesses/json/harness.rb", afl: :cmplog
   fuzzer "fuzz.json.asan",     harness: "harnesses/json/harness.rb", sanitizers: %i[asan ubsan]
 
-  sync_group "gen", dir: "afl-gen"
   sync_group "afl", dir: "afl", primary: true
 
-  bridge :json_gen_bridge, from: "gen", generator: "harnesses/json_gen/json_gen.rb"
-
-  worker :"gen-main",  fuzzer: "fuzz.json_gen.fast", sync_group: "gen", afl_role: :main
-  worker :"simd-main", fuzzer: "fuzz.json.fast",     sync_group: "afl", afl_role: :main do
-    cmplog       "fuzz.json.cmplog"
-    foreign_sync :json_gen_bridge
+  worker :"gen-main",  fuzzer: "fuzz.json.fast", sync_group: "afl" do
+    gen_plugin "libjson_gen.so"
   end
-  worker :"simd-asan", fuzzer: "fuzz.json.asan",     sync_group: "afl"
+  worker :"simd-main", fuzzer: "fuzz.json.fast", sync_group: "afl", afl_role: :main do
+    cmplog "fuzz.json.cmplog"
+  end
+  worker :"simd-asan", fuzzer: "fuzz.json.asan", sync_group: "afl"
 end
 ```
 
 ```diagram
-  +---------------------------+        +--------------------------+
-  |  sync_group "gen"         |        |  sync_group "afl"        |
-  |  (BytecodeVM opcodes)     |        |  (raw JSON bytes)        |
-  |                           |        |                          |
-  |  [gen-main]  [gen-ijon]   |        |  [simd-main] <-- cmplog  |
-  |  [gen-havoc] [gen-nosimd] |        |  [simd-ijon] [simd-ubsan]|
-  +-------------+-------------+        |  [simd-asan] [nosimd-*]  |
-                |                      +------------+-------------+
-                | afl-gen/queue                     ^
-                v                                   | -F foreign_sync
-       +--------+------------------+                |
-       |  bridge: json_gen_bridge  |----------------+
-       |  materialize + dedup JSON |  gen-exported/
-       +---------------------------+
-                                                    | crashes
-                                                    v
-                                       +------------+-------------+
-                                       |  after_run { report }    |
-                                       |  triage -> ddmin -> HTML |
-                                       +--------------------------+
+  +-------------------------------------------------------------------+
+  |  sync_group "afl"  (zero-copy LLMP + single SQLite WAL corpus.db) |
+  |                                                                   |
+  |  [gen-main]  [gen-havoc]  (libjson_gen.so in-process C render)    |
+  |  [gen-ijon]  [gen-nosimd]     |                                   |
+  |                               v  LLMP broadcast (JSON + metadata) |
+  |  [simd-main <-- cmplog] [simd-ijon] [simd-ubsan] [simd-asan]      |
+  |  [nosimd-*]             (raw-byte mutations on structured JSON)   |
+  +-------------------------------+-----------------------------------+
+                                  | crashes (corpus.db)
+                                  v
+                     +------------+-------------+
+                     |  after_run { report }    |
+                     |  triage -> ddmin -> HTML |
+                     +--------------------------+
 ```
 
 ## 0x07 - Automatic Triage: Data Science for Crashes {#s07}
 
 Because the space of Ruby inputs (and nested data formats) is practically infinite, there are essentially infinite trivial variations of the same bug: changing a variable name, adding whitespace, or wrapping an expression in an unused block all trigger the exact same root cause. An overnight run can easily save **thousands of raw crash files** that actually represent only a handful of distinct bugs.
 
-Dumping 5,000 raw crash files on a maintainer is worse than useless. `ruby-fuzzer` treats crash triage as a data-science pipeline, turning raw crash piles into a small, deduplicated set of minimal reproducers while the campaign is still running (`live_triage.rb`) and again after it stops:
+Dumping 5,000 raw crash files on a maintainer is worse than useless. `fuzzkit` treats crash triage as a data-science pipeline, turning raw crash piles into a small, deduplicated set of minimal reproducers while the campaign is still running (`live_triage.rb`, streamed into `corpus.db`'s `clusters` table and live TUI) and again after it stops:
 
 ```diagram
   5,000 raw crashes
@@ -266,14 +258,14 @@ Plenty of great fuzzers are rarely used simply because they are painful to set u
 
 To make fuzzing something a Ruby maintainer will actually run on a Tuesday afternoon, we packaged the entire stack into two pieces:
 
-**1. One prebuilt container image + hermetic `ext4` volumes:** All toolchains, sanitizers, and prebuilt Ruby binaries ship inside `ghcr.io/stevenjohnstone/fuzzkit`. The CLI auto-detects **Apple `container`** (`Virtualization.framework`), **Docker**, or **Podman**. Passing `--hermetic` runs the fleet inside an isolated per-run `ext4` volume with zero host bind mounts: **33.6× faster** queue churn than Docker Desktop bind mounts on Apple Silicon.
+**1. One prebuilt container image + hermetic `ext4` volumes:** `fuzzkit-libafl`, AFL++ LLVM passes, sanitizers, and prebuilt Ruby 4.1.0 binaries ship inside `ghcr.io/stevenjohnstone/fuzzkit`. The CLI auto-detects **Apple `container`** (`Virtualization.framework`), **Docker**, or **Podman**. Passing `--hermetic` runs the fleet inside an isolated per-run `ext4` volume with zero host bind mounts: **33.6× faster** file I/O than Docker Desktop bind mounts on Apple Silicon, paired with a single SQLite WAL `corpus.db` that eliminates queue inode churn.
 
-**2. The `fuzzkit` gem:** Install `gem install fuzzkit` and fuzz your own gem or C extension directly inside your own repository, with no clone of `ruby-fuzzer` required. Drop in a short `fuzz/harness.rb` and `fuzz/campaign.rb`, and one command gives you the full fleet, live `tmux` dashboard, built-in HTTP monitor (`--monitor-port 8080`), automatic triage, and a self-contained HTML report with progressive LLVM coverage and Sankey sync-yield graphs.
+**2. The `fuzzkit` gem:** Install `gem install fuzzkit` and fuzz your own gem or C extension directly inside your own repository, with no clone of `fuzzkit` required. Drop in a short `fuzz/harness.rb` and `fuzz/campaign.rb`, and one command gives you the full fleet, direct `attach` to the live LibAFL SQLite TUI dashboard (Overview, Diagnostics & live `CLUSTERS`—no `tmux`), the host-side HTTP monitor proxy (`--monitor-port 8080` or `monitor`), automatic triage, and a self-contained HTML report with progressive LLVM coverage and Sankey sync-yield graphs.
 
 ```shell
 $ gem install fuzzkit
 $ fuzzkit campaign fuzz/campaign.rb --duration 10m --detach --monitor-port 8080
-$ fuzzkit campaign fuzz/campaign.rb attach     # live tmux fleet dashboard
+$ fuzzkit campaign fuzz/campaign.rb attach     # live LibAFL SQLite TUI dashboard
 $ fuzzkit campaign fuzz/campaign.rb stats      # exec/s, coverage & crashes
 $ fuzzkit campaign fuzz/campaign.rb stop       # triage + HTML report
 ```
@@ -282,7 +274,7 @@ $ fuzzkit campaign fuzz/campaign.rb stop       # triage + HTML report
 
 Local fuzzing finds the first wave of bugs; continuous fuzzing on [Google's OSS-Fuzz](https://github.com/google/oss-fuzz) catches regressions on every future commit. As we saw in [0x01](#s01), almost no Ruby gems are onboarded today, and the few C dependencies that are (`libxml2`, `libyaml`, `gumbo-parser`) leave the Ruby `TypedData` wrappers, GC marking, and encoding glue completely untested.
 
-`ruby-fuzzer` is designed as a fast local workbench with a repeatable **3-stage graduation path** onto OSS-Fuzz (full guide in [docs/oss_fuzz.md](https://github.com/stevenjohnstone/fuzzkit/blob/main/docs/oss_fuzz.md), plus a ready-to-use AI agent skill in [skills/oss-fuzz-ruby/SKILL.md](https://github.com/stevenjohnstone/fuzzkit/blob/main/skills/oss-fuzz-ruby/SKILL.md)):
+`fuzzkit` is designed as a fast local workbench with a repeatable **3-stage graduation path** onto OSS-Fuzz (full guide in [docs/oss_fuzz.md](https://github.com/stevenjohnstone/fuzzkit/blob/main/docs/oss_fuzz.md), plus a ready-to-use AI agent skill in [skills/oss-fuzz-ruby/SKILL.md](https://github.com/stevenjohnstone/fuzzkit/blob/main/skills/oss-fuzz-ruby/SKILL.md)):
 
 ```diagram
   Stage 1: Local harness (fuzzkit)
@@ -303,4 +295,4 @@ Local fuzzing finds the first wave of bugs; continuous fuzzing on [Google's OSS-
 
 Whether a gem is pure Ruby, a C extension, or a wrapper around a vendored C library, the goal is the same: make going from zero fuzzing to continuous OSS-Fuzz coverage a single afternoon's work rather than a research project.
 
-> **[NEXT]** Ready to try `fuzzkit` on a gem, onboard a project to OSS-Fuzz, or browse the 49 built-in ecosystem campaigns? Head to [github.com/stevenjohnstone/fuzzkit](https://github.com/stevenjohnstone/fuzzkit). If you use `fuzzkit` to uncover a public bug, please open a PR adding it to [bugs/INDEX.md](https://github.com/stevenjohnstone/fuzzkit/blob/main/bugs/INDEX.md) so we can learn what worked and keep improving the fuzzer.
+> **[NEXT]** Ready to try `fuzzkit` on a gem, onboard a project to OSS-Fuzz, or browse the 55 built-in ecosystem campaigns? Head to [github.com/stevenjohnstone/fuzzkit](https://github.com/stevenjohnstone/fuzzkit). If you use `fuzzkit` to uncover a public bug, please open a PR adding it to [bugs/INDEX.md](https://github.com/stevenjohnstone/fuzzkit/blob/main/bugs/INDEX.md) so we can learn what worked and keep improving the fuzzer.

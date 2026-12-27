@@ -3,14 +3,14 @@
 
 # Hybrid Bytecode-VM + Raw-Byte Liquid Fuzzing Campaign (`liquid_hybrid`):
 #   Fuzzes `Shopify/liquid` `main` (`v5.14.1+`, `:strict2` + `:lax` + `SelfDrop`
-#   + `ResourceLimits` + `StandardFilters`) across two cooperating AFL++ sync groups:
-#     1. `gen` (4 workers): `liquid_gen` BytecodeVM synthesizing syntactically
-#        rich (and boundary) Liquid templates covering all tags, filters,
-#        expressions, Drops, `self`, partials, and whitespace trimming.
-#     2. `gen-bridge` (1 bridge worker): continuously materializes & deduplicates
-#        newly discovered Liquid templates into `gen-exported/`.
-#     3. `afl` (8 workers): raw-byte `fast` + `cmplog` + `ijon` workers ingesting
-#        exported templates via `-F` foreign sync and hammering parser/lexer edge
+#   + `ResourceLimits` + `StandardFilters`) in a single LibAFL LLMP sync group:
+#     1. `gen-*` (4 workers): LibAFL `BytecodePluginMutator` workers mutating
+#        `BytecodeMeta` in Rust, rendering syntactically rich (and boundary)
+#        Liquid templates via dlopen'd `libliquid_gen.so` (`gen_render`),
+#        executing `fuzz.liquid.*` directly, and broadcasting rendered templates
+#        + `BytecodeMeta` over LLMP.
+#     2. `liq-*` (8 workers): raw-byte `fast` + `cmplog` + `ijon` workers
+#        ingesting LLMP-broadcast templates and hammering parser/lexer edge
 #        cases, `:strict2` vs `:lax` differentials, `ResourceLimits`, and encoding.
 #
 # Usage:
@@ -39,23 +39,17 @@ ruby_dir = non_empty_env.call("RUBY_DIR")
 liquid_dir = non_empty_env.call("LIQUID_DIR") || "tmp/gems/liquid"
 base64_dir = non_empty_env.call("BASE64_DIR") || "tmp/gems/base64"
 bigdecimal_dir = non_empty_env.call("BIGDECIMAL_DIR") || "tmp/gems/bigdecimal"
-max_gen_input = Integer(non_empty_env.call("FUZZ_GEN_MAX_INPUT_SIZE") || "256")
 max_raw_input = Integer(non_empty_env.call("FUZZ_MAX_INPUT_SIZE") || "4096")
 
-base_env = {
+raw_env = {
   FUZZ_RUBY_LOOP: non_empty_env.call("FUZZ_RUBY_LOOP") || "1000",
   FUZZ_RUBY_CHECK_EXCEPTIONS: non_empty_env.call("FUZZ_RUBY_CHECK_EXCEPTIONS") || "1",
+  FUZZ_RUBY_MAX_INPUT_SIZE: max_raw_input.to_s,
   FUZZ_LIQUID_CHECK_DIFF: non_empty_env.call("FUZZ_LIQUID_CHECK_DIFF") || "1",
   AFL_FAST_CAL: non_empty_env.call("AFL_FAST_CAL") || "1",
   AFL_SYNC_TIME: non_empty_env.call("AFL_SYNC_TIME") || "30",
   AFL_FRAMESHIFT_DISABLE: non_empty_env.call("AFL_FRAMESHIFT_DISABLE") || "1"
 }
-
-gen_env = base_env.merge(
-  FUZZ_RUBY_NO_AUTODICT: non_empty_env.call("FUZZ_RUBY_NO_AUTODICT") || "1",
-  FUZZ_RUBY_MAX_INPUT_SIZE: max_gen_input.to_s
-)
-raw_env = base_env.merge(FUZZ_RUBY_MAX_INPUT_SIZE: max_raw_input.to_s)
 
 LIQUID_BASE_OPTS = {
   shape: :ruby_afl,
@@ -71,15 +65,6 @@ LIQUID_INSTRUMENT = [
 LIQUID_RAW_OPTS = LIQUID_BASE_OPTS.merge(
   harness: "harnesses/liquid/harness.rb",
   instrument_ruby: LIQUID_INSTRUMENT
-).freeze
-
-LIQUID_GEN_OPTS = LIQUID_BASE_OPTS.merge(
-  harness: "harnesses/liquid_gen/harness.rb",
-  input_formatter: "harnesses/liquid_gen/input_formatter.rb",
-  instrument_ruby: [
-    "harnesses/liquid_gen/liquid_gen.rb",
-    "harnesses/liquid/harness.rb:liquid_raw"
-  ] + LIQUID_INSTRUMENT
 ).freeze
 
 RubyFuzzer.campaign "liquid_hybrid" do
@@ -111,12 +96,6 @@ ruby :cruby,
              check: "ext/bigdecimal",
              dir: bigdecimal_dir
 
-  corpus_generator :corpus_liquid_gen,
-                   source: :cruby,
-                   script: "harnesses/liquid_gen/gen_seeds.rb",
-                   dir: "corpus-liquid-gen",
-                   max_input_size: max_gen_input
-
   corpus_generator :corpus_liquid_raw,
                    source: :cruby,
                    script: "harnesses/liquid/gen_seeds.rb",
@@ -128,62 +107,43 @@ ruby :cruby,
   fuzzer "fuzz.liquid.cmplog", **LIQUID_RAW_OPTS, vm_check: false, ijon: false, cmp: true,  sanitizers: [], afl: :cmplog
   fuzzer "fuzz.liquid.ijon",   **LIQUID_RAW_OPTS, vm_check: false, ijon: true,  cmp: true,  sanitizers: [], afl: :pcguard
 
-  # Bytecode-VM generator fuzzers
-  fuzzer "fuzz.liquid_gen.fast",   **LIQUID_GEN_OPTS, vm_check: false, ijon: false, cmp: false, sanitizers: [], afl: :pcguard
-  fuzzer "fuzz.liquid_gen.cmplog", **LIQUID_GEN_OPTS, vm_check: false, ijon: false, cmp: true,  sanitizers: [], afl: :cmplog
-  fuzzer "fuzz.liquid_gen.ijon",   **LIQUID_GEN_OPTS, vm_check: false, ijon: true,  cmp: true,  sanitizers: [], afl: :pcguard
-
-  sync_group "gen", dir: "afl-gen"
   sync_group "afl", dir: "afl", primary: true
 
-  bridge :liquid_gen_bridge,
-         from: "gen",
-         generator: "harnesses/liquid_gen/liquid_gen.rb",
-         source: :cruby,
-         fuzzer: "fuzz.liquid_gen.fast",
-         seeds_dir: "tmp/fuzz-liquid-hybrid/gen-exported",
-         worker_id: :"gen-bridge",
-         max_input_size: max_raw_input,
-         prefix: "liq",
-         color: "#c084fc"
-
-  # 4 BytecodeVM Liquid generator workers
+  # 4 LibAFL BytecodePluginMutator workers rendering Liquid via libliquid_gen.so
   [
-    { id: :"gen-main",  fuzzer: "fuzz.liquid_gen.fast", role: :main, cmplog: "fuzz.liquid_gen.cmplog", schedule: "explore", afl_flags: [],          color: "#60a5fa" },
-    { id: :"gen-fast",  fuzzer: "fuzz.liquid_gen.fast", role: nil,   cmplog: nil,                      schedule: "fast",    afl_flags: [],          color: "#93c5fd" },
-    { id: :"gen-havoc", fuzzer: "fuzz.liquid_gen.fast", role: nil,   cmplog: nil,                      schedule: "coe",     afl_flags: ["-L", "0"], color: "#bfdbfe" },
-    { id: :"gen-ijon",  fuzzer: "fuzz.liquid_gen.ijon", role: nil,   cmplog: nil,                      schedule: "explore", afl_flags: [],          color: "#f59e0b" }
+    { id: :"gen-main",  fuzzer: "fuzz.liquid.fast", role: nil, schedule: "explore", only: "1", color: "#60a5fa" },
+    { id: :"gen-fast",  fuzzer: "fuzz.liquid.fast", role: nil, schedule: "fast",    only: "1", color: "#93c5fd" },
+    { id: :"gen-havoc", fuzzer: "fuzz.liquid.fast", role: nil, schedule: "coe",     only: "0", color: "#bfdbfe" },
+    { id: :"gen-ijon",  fuzzer: "fuzz.liquid.ijon", role: nil, schedule: "explore", only: "1", color: "#f59e0b" }
   ].each do |w|
-    worker w[:id], fuzzer: w[:fuzzer], sync_group: "gen", afl_role: w[:role] do
-      cmplog w[:cmplog] if w[:cmplog]
+    worker w[:id], fuzzer: w[:fuzzer], sync_group: "afl", afl_role: w[:role] do
       schedule w[:schedule]
-      seeds from: :corpus_liquid_gen, filter: :self_pass, cache_key: "#{w[:fuzzer]}_pass"
-      dict :none
-      max_input_size max_gen_input
-      afl_flags(*w[:afl_flags]) unless w[:afl_flags].empty?
+      seeds from: :corpus_liquid_raw, filter: :self_pass, cache_key: "#{w[:fuzzer]}_pass"
+      dict "harnesses/liquid/liquid.dict"
+      gen_plugin "libliquid_gen.so"
+      max_input_size max_raw_input
       mem_limit :none
-      env(**gen_env)
+      env(**raw_env, AFL_CUSTOM_MUTATOR_ONLY: w[:only])
       color w[:color]
     end
   end
 
   # 8 raw-byte Liquid workers
   [
-    { id: :"liq-main",   fuzzer: "fuzz.liquid.fast", role: :main, cmplog: "fuzz.liquid.cmplog", foreign: true,  schedule: "explore", afl_flags: [],          color: "#38bdf8" },
-    { id: :"liq-fast-1", fuzzer: "fuzz.liquid.fast", role: nil,   cmplog: nil,                  foreign: false, schedule: "fast",    afl_flags: [],          color: "#7dd3fc" },
-    { id: :"liq-fast-2", fuzzer: "fuzz.liquid.fast", role: nil,   cmplog: nil,                  foreign: false, schedule: "coe",     afl_flags: ["-L", "0"], color: "#0ea5e9" },
-    { id: :"liq-fast-3", fuzzer: "fuzz.liquid.fast", role: nil,   cmplog: nil,                  foreign: false, schedule: "lin",     afl_flags: [],          color: "#0284c7" },
-    { id: :"liq-fast-4", fuzzer: "fuzz.liquid.fast", role: nil,   cmplog: nil,                  foreign: false, schedule: "rare",    afl_flags: [],          color: "#0369a1" },
-    { id: :"liq-ijon-1", fuzzer: "fuzz.liquid.ijon", role: nil,   cmplog: nil,                  foreign: false, schedule: "explore", afl_flags: [],          color: "#f59e0b" },
-    { id: :"liq-ijon-2", fuzzer: "fuzz.liquid.ijon", role: nil,   cmplog: nil,                  foreign: false, schedule: "coe",     afl_flags: ["-L", "0"], color: "#fbbf24" },
-    { id: :"liq-ijon-3", fuzzer: "fuzz.liquid.ijon", role: nil,   cmplog: nil,                  foreign: false, schedule: "fast",    afl_flags: [],          color: "#d97706" }
+    { id: :"liq-main",   fuzzer: "fuzz.liquid.fast", role: :main, cmplog: "fuzz.liquid.cmplog", schedule: "explore", afl_flags: [],          color: "#38bdf8" },
+    { id: :"liq-fast-1", fuzzer: "fuzz.liquid.fast", role: nil,   cmplog: nil,                  schedule: "fast",    afl_flags: [],          color: "#7dd3fc" },
+    { id: :"liq-fast-2", fuzzer: "fuzz.liquid.fast", role: nil,   cmplog: nil,                  schedule: "coe",     afl_flags: ["-L", "0"], color: "#0ea5e9" },
+    { id: :"liq-fast-3", fuzzer: "fuzz.liquid.fast", role: nil,   cmplog: nil,                  schedule: "lin",     afl_flags: [],          color: "#0284c7" },
+    { id: :"liq-fast-4", fuzzer: "fuzz.liquid.fast", role: nil,   cmplog: nil,                  schedule: "rare",    afl_flags: [],          color: "#0369a1" },
+    { id: :"liq-ijon-1", fuzzer: "fuzz.liquid.ijon", role: nil,   cmplog: nil,                  schedule: "explore", afl_flags: [],          color: "#f59e0b" },
+    { id: :"liq-ijon-2", fuzzer: "fuzz.liquid.ijon", role: nil,   cmplog: nil,                  schedule: "coe",     afl_flags: ["-L", "0"], color: "#fbbf24" },
+    { id: :"liq-ijon-3", fuzzer: "fuzz.liquid.ijon", role: nil,   cmplog: nil,                  schedule: "fast",    afl_flags: [],          color: "#d97706" }
   ].each do |w|
     worker w[:id], fuzzer: w[:fuzzer], sync_group: "afl", afl_role: w[:role] do
       cmplog w[:cmplog] if w[:cmplog]
       schedule w[:schedule]
       seeds from: :corpus_liquid_raw, filter: :self_pass, cache_key: "#{w[:fuzzer]}_pass"
       dict "harnesses/liquid/liquid.dict"
-      foreign_sync :liquid_gen_bridge if w[:foreign]
       afl_flags(*w[:afl_flags]) unless w[:afl_flags].empty?
       mem_limit :none
       env(**raw_env)

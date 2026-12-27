@@ -120,10 +120,12 @@ module RubyFuzzer
         mark_invoked!
         return nil if Thread.current[:ruby_fuzzer_compiling_dsl]
 
-        cname = context(**ws_opts)[:container_name]
+        ctx = context(**ws_opts)
+        cname = ctx[:container_name]
         raise CampaignError, "Container '#{cname}' is not running" unless Campaign.container_running?(cname)
 
-        exec(*Campaign::ContainerRuntime.exec_cmd(cname, ["tmux", "-2", "attach-session", "-t", "fuzzer"], interactive: true, tty: true))
+        guest_afl = Campaign.guest_path_for(ctx[:ws][:afl_dir], ctx, ws_key: "dir")
+        exec(*Campaign::ContainerRuntime.exec_cmd(cname, ["ruby", "/ruby-fuzzer/runtime/status.rb", guest_afl], interactive: true, tty: true))
       end
 
       def report!(dry_run: false, **opts)

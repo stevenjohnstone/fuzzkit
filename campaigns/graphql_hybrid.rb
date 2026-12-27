@@ -4,13 +4,14 @@
 # Hybrid Bytecode-VM + Raw-Byte GraphQL & `graphql-c_parser` Campaign (`graphql_hybrid`):
 #   Fuzzes `rmosolgo/graphql-ruby` (`2.6.16`) + `graphql-c_parser` (Ragel C lexer
 #   + Bison C parser in `graphql-c_parser/ext/graphql_c_parser_ext/`) under ASan,
-#   UBSan, `VM_CHECK_MODE`, CmpLog, and IJON across two cooperating AFL++ sync groups:
-#     1. `gen` (4 workers): `GraphqlGen` BytecodeVM synthesizing valid & borderline
-#        GraphQL operations, fragments, directives, block strings, Unicode escapes,
-#        and SDL definitions.
-#     2. `gen-bridge` (1 bridge worker): exports generated GraphQL docs into `gen-exported/`.
-#     3. `afl` (12 workers): raw-byte `fast` + `cmplog` + `ijon` + `ubsan` + `asan`
-#        workers ingesting exported docs via `-F` foreign sync and hammering C parser
+#   UBSan, `VM_CHECK_MODE`, CmpLog, and IJON in a single LibAFL LLMP sync group:
+#     1. `gen-*` (4 workers): LibAFL `BytecodePluginMutator` workers mutating
+#        `BytecodeMeta` in Rust, rendering GraphQL operations, fragments,
+#        directives, block strings, Unicode escapes, and SDL definitions via
+#        dlopen'd `libgraphql_gen.so` (`gen_render`), executing `fuzz.graphql.*`
+#        directly, and broadcasting rendered docs + `BytecodeMeta` over LLMP.
+#     2. `gql-*` (12 workers): raw-byte `fast` + `cmplog` + `ijon` + `ubsan` +
+#        `asan` workers ingesting LLMP-broadcast docs and hammering C parser
 #        memory safety, C-vs-Ruby parser differentials, validation, and complexity.
 #
 # Usage:
@@ -42,24 +43,18 @@ graphql_dir = non_empty_env.call("GRAPHQL_DIR") || "tmp/gems/graphql-ruby"
 base64_dir = non_empty_env.call("BASE64_DIR") || "tmp/gems/base64"
 fiber_storage_dir = non_empty_env.call("FIBER_STORAGE_DIR") || "tmp/gems/fiber-storage"
 logger_dir = non_empty_env.call("LOGGER_DIR") || "tmp/gems/logger"
-max_gen_input = Integer(non_empty_env.call("FUZZ_GEN_MAX_INPUT_SIZE") || "256")
 max_raw_input = Integer(non_empty_env.call("FUZZ_MAX_INPUT_SIZE") || "4096")
 
-base_env = {
+raw_env = {
   FUZZ_RUBY_LOOP: non_empty_env.call("FUZZ_RUBY_LOOP") || "1000",
   FUZZ_RUBY_CHECK_EXCEPTIONS: non_empty_env.call("FUZZ_RUBY_CHECK_EXCEPTIONS") || "1",
+  FUZZ_RUBY_MAX_INPUT_SIZE: max_raw_input.to_s,
   FUZZ_GRAPHQL_CHECK_DIFF: non_empty_env.call("FUZZ_GRAPHQL_CHECK_DIFF") || "1",
   FUZZ_GRAPHQL_CHECK_EXEC_DIFF: non_empty_env.call("FUZZ_GRAPHQL_CHECK_EXEC_DIFF") || "1",
   AFL_FAST_CAL: non_empty_env.call("AFL_FAST_CAL") || "1",
   AFL_SYNC_TIME: non_empty_env.call("AFL_SYNC_TIME") || "30",
   AFL_FRAMESHIFT_DISABLE: non_empty_env.call("AFL_FRAMESHIFT_DISABLE") || "1"
 }
-
-gen_env = base_env.merge(
-  FUZZ_RUBY_NO_AUTODICT: non_empty_env.call("FUZZ_RUBY_NO_AUTODICT") || "1",
-  FUZZ_RUBY_MAX_INPUT_SIZE: max_gen_input.to_s
-)
-raw_env = base_env.merge(FUZZ_RUBY_MAX_INPUT_SIZE: max_raw_input.to_s)
 
 GRAPHQL_BASE_OPTS = {
   shape: :ruby_afl,
@@ -81,15 +76,6 @@ GRAPHQL_INSTRUMENT = [
 GRAPHQL_RAW_OPTS = GRAPHQL_BASE_OPTS.merge(
   harness: "harnesses/graphql/harness.rb",
   instrument_ruby: GRAPHQL_INSTRUMENT
-).freeze
-
-GRAPHQL_GEN_OPTS = GRAPHQL_BASE_OPTS.merge(
-  harness: "harnesses/graphql_gen/harness.rb",
-  input_formatter: "harnesses/graphql_gen/input_formatter.rb",
-  instrument_ruby: [
-    "harnesses/graphql_gen/graphql_gen.rb",
-    "harnesses/graphql/harness.rb:graphql_raw"
-  ] + GRAPHQL_INSTRUMENT
 ).freeze
 
 RubyFuzzer.campaign "graphql_hybrid" do
@@ -127,12 +113,6 @@ ruby :cruby,
              check: "lib/logger.rb",
              dir: logger_dir
 
-  corpus_generator :corpus_graphql_gen,
-                   source: :cruby,
-                   script: "harnesses/graphql_gen/gen_seeds.rb",
-                   dir: "corpus-graphql-gen",
-                   max_input_size: max_gen_input
-
   corpus_generator :corpus_graphql_raw,
                    source: :cruby,
                    script: "harnesses/graphql/gen_seeds.rb",
@@ -146,66 +126,47 @@ ruby :cruby,
   fuzzer "fuzz.graphql.ubsan",  **GRAPHQL_RAW_OPTS, vm_check: true,  ijon: false, cmp: false, sanitizers: [:ubsan],       afl: :pcguard
   fuzzer "fuzz.graphql.asan",   **GRAPHQL_RAW_OPTS, vm_check: true,  ijon: false, cmp: false, sanitizers: %i[asan ubsan], afl: :pcguard
 
-  # Bytecode-VM generator fuzzers
-  fuzzer "fuzz.graphql_gen.fast",   **GRAPHQL_GEN_OPTS, vm_check: false, ijon: false, cmp: false, sanitizers: [], afl: :pcguard
-  fuzzer "fuzz.graphql_gen.cmplog", **GRAPHQL_GEN_OPTS, vm_check: false, ijon: false, cmp: true,  sanitizers: [], afl: :cmplog
-  fuzzer "fuzz.graphql_gen.ijon",   **GRAPHQL_GEN_OPTS, vm_check: false, ijon: true,  cmp: true,  sanitizers: [], afl: :pcguard
-
-  sync_group "gen", dir: "afl-gen"
   sync_group "afl", dir: "afl", primary: true
 
-  bridge :graphql_gen_bridge,
-         from: "gen",
-         generator: "harnesses/graphql_gen/graphql_gen.rb",
-         source: :cruby,
-         fuzzer: "fuzz.graphql_gen.fast",
-         seeds_dir: "tmp/fuzz-graphql-hybrid/gen-exported",
-         worker_id: :"gen-bridge",
-         max_input_size: max_raw_input,
-         prefix: "gql",
-         color: "#c084fc"
-
-  # 4 BytecodeVM GraphQL generator workers
+  # 4 LibAFL BytecodePluginMutator workers rendering GraphQL via libgraphql_gen.so
   [
-    { id: :"gen-main",  fuzzer: "fuzz.graphql_gen.fast", role: :main, cmplog: "fuzz.graphql_gen.cmplog", schedule: "explore", afl_flags: [],          color: "#60a5fa" },
-    { id: :"gen-fast",  fuzzer: "fuzz.graphql_gen.fast", role: nil,   cmplog: nil,                       schedule: "fast",    afl_flags: [],          color: "#93c5fd" },
-    { id: :"gen-havoc", fuzzer: "fuzz.graphql_gen.fast", role: nil,   cmplog: nil,                       schedule: "coe",     afl_flags: ["-L", "0"], color: "#bfdbfe" },
-    { id: :"gen-ijon",  fuzzer: "fuzz.graphql_gen.ijon", role: nil,   cmplog: nil,                       schedule: "explore", afl_flags: [],          color: "#f59e0b" }
+    { id: :"gen-main",  fuzzer: "fuzz.graphql.fast", role: nil, schedule: "explore", only: "1", color: "#60a5fa" },
+    { id: :"gen-fast",  fuzzer: "fuzz.graphql.fast", role: nil, schedule: "fast",    only: "1", color: "#93c5fd" },
+    { id: :"gen-havoc", fuzzer: "fuzz.graphql.fast", role: nil, schedule: "coe",     only: "0", color: "#bfdbfe" },
+    { id: :"gen-ijon",  fuzzer: "fuzz.graphql.ijon", role: nil, schedule: "explore", only: "1", color: "#f59e0b" }
   ].each do |w|
-    worker w[:id], fuzzer: w[:fuzzer], sync_group: "gen", afl_role: w[:role] do
-      cmplog w[:cmplog] if w[:cmplog]
+    worker w[:id], fuzzer: w[:fuzzer], sync_group: "afl", afl_role: w[:role] do
       schedule w[:schedule]
-      seeds from: :corpus_graphql_gen, filter: :self_pass, cache_key: "#{w[:fuzzer]}_pass"
-      dict :none
-      max_input_size max_gen_input
-      afl_flags(*w[:afl_flags]) unless w[:afl_flags].empty?
+      seeds from: :corpus_graphql_raw, filter: :self_pass, cache_key: "#{w[:fuzzer]}_pass"
+      dict "harnesses/graphql/graphql.dict"
+      gen_plugin "libgraphql_gen.so"
+      max_input_size max_raw_input
       mem_limit :none
-      env(**gen_env)
+      env(**raw_env, AFL_CUSTOM_MUTATOR_ONLY: w[:only])
       color w[:color]
     end
   end
 
   # 12 raw-byte C-ext + differential workers (heavy ASan/UBSan weighting)
   [
-    { id: :"gql-main",    fuzzer: "fuzz.graphql.fast",  role: :main, cmplog: "fuzz.graphql.cmplog", foreign: true,  schedule: "explore", afl_flags: [],          color: "#38bdf8" },
-    { id: :"gql-fast",    fuzzer: "fuzz.graphql.fast",  role: nil,   cmplog: nil,                   foreign: false, schedule: "fast",    afl_flags: [],          color: "#7dd3fc" },
-    { id: :"gql-ijon-1",  fuzzer: "fuzz.graphql.ijon",  role: nil,   cmplog: nil,                   foreign: false, schedule: "explore", afl_flags: [],          color: "#f59e0b" },
-    { id: :"gql-ijon-2",  fuzzer: "fuzz.graphql.ijon",  role: nil,   cmplog: nil,                   foreign: false, schedule: "coe",     afl_flags: ["-L", "0"], color: "#fbbf24" },
-    { id: :"gql-ubsan-1", fuzzer: "fuzz.graphql.ubsan", role: nil,   cmplog: nil,                   foreign: false, schedule: "fast",    afl_flags: [],          color: "#34d399" },
-    { id: :"gql-ubsan-2", fuzzer: "fuzz.graphql.ubsan", role: nil,   cmplog: nil,                   foreign: false, schedule: "explore", afl_flags: [],          color: "#10b981" },
-    { id: :"gql-ubsan-3", fuzzer: "fuzz.graphql.ubsan", role: nil,   cmplog: nil,                   foreign: false, schedule: "coe",     afl_flags: [],          color: "#059669" },
-    { id: :"gql-asan-1",  fuzzer: "fuzz.graphql.asan",  role: nil,   cmplog: nil,                   foreign: false, schedule: "fast",    afl_flags: [],          color: "#fb7185" },
-    { id: :"gql-asan-2",  fuzzer: "fuzz.graphql.asan",  role: nil,   cmplog: nil,                   foreign: false, schedule: "explore", afl_flags: [],          color: "#f43f5e" },
-    { id: :"gql-asan-3",  fuzzer: "fuzz.graphql.asan",  role: nil,   cmplog: nil,                   foreign: false, schedule: "coe",     afl_flags: ["-L", "0"], color: "#fda4af" },
-    { id: :"gql-asan-4",  fuzzer: "fuzz.graphql.asan",  role: nil,   cmplog: nil,                   foreign: false, schedule: "lin",     afl_flags: [],          color: "#e11d48" },
-    { id: :"gql-asan-5",  fuzzer: "fuzz.graphql.asan",  role: nil,   cmplog: nil,                   foreign: false, schedule: "rare",    afl_flags: [],          color: "#be123c" }
+    { id: :"gql-main",    fuzzer: "fuzz.graphql.fast",  role: :main, cmplog: "fuzz.graphql.cmplog", schedule: "explore", afl_flags: [],          color: "#38bdf8" },
+    { id: :"gql-fast",    fuzzer: "fuzz.graphql.fast",  role: nil,   cmplog: nil,                   schedule: "fast",    afl_flags: [],          color: "#7dd3fc" },
+    { id: :"gql-ijon-1",  fuzzer: "fuzz.graphql.ijon",  role: nil,   cmplog: nil,                   schedule: "explore", afl_flags: [],          color: "#f59e0b" },
+    { id: :"gql-ijon-2",  fuzzer: "fuzz.graphql.ijon",  role: nil,   cmplog: nil,                   schedule: "coe",     afl_flags: ["-L", "0"], color: "#fbbf24" },
+    { id: :"gql-ubsan-1", fuzzer: "fuzz.graphql.ubsan", role: nil,   cmplog: nil,                   schedule: "fast",    afl_flags: [],          color: "#34d399" },
+    { id: :"gql-ubsan-2", fuzzer: "fuzz.graphql.ubsan", role: nil,   cmplog: nil,                   schedule: "explore", afl_flags: [],          color: "#10b981" },
+    { id: :"gql-ubsan-3", fuzzer: "fuzz.graphql.ubsan", role: nil,   cmplog: nil,                   schedule: "coe",     afl_flags: [],          color: "#059669" },
+    { id: :"gql-asan-1",  fuzzer: "fuzz.graphql.asan",  role: nil,   cmplog: nil,                   schedule: "fast",    afl_flags: [],          color: "#fb7185" },
+    { id: :"gql-asan-2",  fuzzer: "fuzz.graphql.asan",  role: nil,   cmplog: nil,                   schedule: "explore", afl_flags: [],          color: "#f43f5e" },
+    { id: :"gql-asan-3",  fuzzer: "fuzz.graphql.asan",  role: nil,   cmplog: nil,                   schedule: "coe",     afl_flags: ["-L", "0"], color: "#fda4af" },
+    { id: :"gql-asan-4",  fuzzer: "fuzz.graphql.asan",  role: nil,   cmplog: nil,                   schedule: "lin",     afl_flags: [],          color: "#e11d48" },
+    { id: :"gql-asan-5",  fuzzer: "fuzz.graphql.asan",  role: nil,   cmplog: nil,                   schedule: "rare",    afl_flags: [],          color: "#be123c" }
   ].each do |w|
     worker w[:id], fuzzer: w[:fuzzer], sync_group: "afl", afl_role: w[:role] do
       cmplog w[:cmplog] if w[:cmplog]
       schedule w[:schedule]
       seeds from: :corpus_graphql_raw, filter: :self_pass, cache_key: "#{w[:fuzzer]}_pass"
       dict "harnesses/graphql/graphql.dict"
-      foreign_sync :graphql_gen_bridge if w[:foreign]
       afl_flags(*w[:afl_flags]) unless w[:afl_flags].empty?
       mem_limit :none
       env(**raw_env)

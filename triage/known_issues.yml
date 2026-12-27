@@ -142,6 +142,14 @@
     reason: ABRT
     frame_regex: "__gmp_default_(?:allocate|reallocate)"
 
+- id: cruby-gmp-oom-abort
+  title: "libgmp default allocator aborts on OOM under cruby_exec RLIMIT_AS (GNU MP: Cannot allocate memory)"
+  kind: quirk
+  match:
+    verify_profile: cruby_exec
+    reason: ABRT
+    preamble_regex: "GNU MP: Cannot allocate memory"
+
 - id: cruby-rust-oom-abort
   title: "YJIT/ZJIT Rust allocator aborts on OOM under cruby_exec RLIMIT_AS (std::alloc::rust_oom)"
   kind: quirk
@@ -183,3 +191,11 @@
     verify_profile: cruby_exec
     reason: ABRT
     preamble_regex: "ERROR: UndefinedBehaviorSanitizer: out of memory"
+
+- id: cruby-jit-diff-cerr-nomemory
+  title: "JIT diff canonicalization hits NoMemoryError under cruby_exec RLIMIT_AS (JIT code-cache mmap reduces headroom)"
+  kind: quirk
+  match:
+    verify_profile: cruby_exec
+    reason: ABRT
+    headline_regex: "INVARIANT\\[jit_diff\\]:.*CERR:NoMemoryError"
