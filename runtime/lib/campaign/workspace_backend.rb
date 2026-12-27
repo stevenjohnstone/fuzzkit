@@ -63,11 +63,32 @@ module RubyFuzzer
         "#{VOLUME_PREFIX}#{run_id}"
       end
 
+      RUN_ID_ADJECTIVES = %w[
+        amber agile bold brisk bright calm crisp clever coral crimson
+        daring deft eager fair fast fierce frosty gentle gleaming golden
+        grand hardy hasty keen kind lively lucid merry mighty misty
+        nimble noble ochre crisp pale placid proud quick quiet rapid
+        ready rosy ruby rustic sage sharp silent silver sleek smart
+        smooth snappy solar solid sonic spry steady stout sunny swift
+        tidy vivid warm wild witty zesty
+      ].uniq.freeze
+
+      RUN_ID_NOUNS = %w[
+        acorn alder badger birch brook cedar cliff cloud comet coral
+        crane creek crow dawn delta dune eagle ember falcon fern
+        finch fjord flint fox gale gecko glade grove gull hawk
+        heron ibis jade jay kestrel lark laurel lynx maple marsh
+        meadow merlin mink moss newt oak osprey otter owl panda
+        pebble pine plover puma quartz raven reed robin seal spark
+        spruce stork swift tern thrush tiger wren
+      ].uniq.freeze
+
       def generate_run_id(campaign_name)
         slug = campaign_name.to_s.downcase.gsub(/[^a-z0-9]+/, "-").gsub(/\A-+|-+\z/, "")
         slug = "default" if slug.empty?
-        ts = Time.now.utc.strftime("%Y%m%d-%H%M%S")
-        "#{slug[0, 28]}-#{ts}-#{SecureRandom.hex(3)}"
+        adj = RUN_ID_ADJECTIVES[SecureRandom.random_number(RUN_ID_ADJECTIVES.length)]
+        noun = RUN_ID_NOUNS[SecureRandom.random_number(RUN_ID_NOUNS.length)]
+        "#{slug[0, 28]}-#{adj}-#{noun}"
       end
 
       def for_context(ctx)

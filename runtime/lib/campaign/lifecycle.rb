@@ -110,7 +110,16 @@ module RubyFuzzer
         bin_dir: cli[:bin_dir]
       )
       lifecycle = merge_lifecycle(plan["lifecycle"], cli)
-      hermetic = !in_docker? && (cli[:hermetic] == true || ENV["FUZZ_HERMETIC"].to_s.strip == "1")
+      env_hermetic = ENV["FUZZ_HERMETIC"].to_s.strip
+      hermetic = if in_docker?
+                   false
+                 elsif !cli[:hermetic].nil?
+                   cli[:hermetic] == true
+                 elsif !env_hermetic.empty?
+                   !%w[0 false no off].include?(env_hermetic.downcase)
+                 else
+                   true
+                 end
       run_id = cli[:run_id].to_s.strip
       run_id = WorkspaceBackend.generate_run_id(plan["name"]) if hermetic && run_id.empty?
       cname = if hermetic && cli[:container_name].to_s.strip.empty?

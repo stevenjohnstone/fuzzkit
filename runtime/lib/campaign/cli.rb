@@ -117,7 +117,7 @@ module RubyFuzzer
           op.on("--report", "Enable post-run report (triage + coverage + unified HTML)") { opts[:report] = true }
           op.on("--no-coverage", "--skip-coverage", "Skip LLVM coverage collection during report") { opts[:no_coverage] = true }
           op.on("--publish", "Enable post-run report publishing") { opts[:publish] = true }
-          op.on("--hermetic", "Run inside an isolated per-run named volume (no host bind mounts)") { opts[:hermetic] = true }
+          op.on("--[no-]hermetic", "Run inside an isolated per-run named volume (default: on; --no-hermetic uses host bind mounts)") { |v| opts[:hermetic] = v }
           op.on("--full", "Pull entire workspace including queue/ (for pull subcommand)") { opts[:full] = true }
           op.on("--monitor-port PORT", Integer, "Publish localhost:PORT -> PORT and auto-start bin/monitor.rb on run") { |v| opts[:monitor_port] = v }
           op.on("--port PORT", Integer, "HTTP port for monitor subcommand (default: 8080)") { |v| opts[:port] = v }

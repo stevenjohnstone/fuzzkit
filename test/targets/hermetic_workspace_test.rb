@@ -100,7 +100,7 @@ class HermeticWorkspaceTest < Minitest::Test
 
   def test_run_id_generation_and_push_pull_cmds
     rid = WB.generate_run_id("Psych Hybrid!")
-    assert_match(/\Apsych-hybrid-\d{8}-\d{6}-[0-9a-f]{6}\z/, rid)
+    assert_match(/\Apsych-hybrid-[a-z]+-[a-z]+\z/, rid)
 
     with_env("FUZZ_CONTAINER_RUNTIME" => "container", "FUZZ_CONTAINER_CPUS" => "2", "FUZZ_CONTAINER_MEMORY" => "2G") do
       pcmd = CR.push_tar_cmd(volume: "ruby-fuzz-run-r1", image: "ruby-fuzzer")
