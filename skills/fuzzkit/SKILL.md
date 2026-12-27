@@ -66,7 +66,7 @@ end
 
 ```bash
 fuzzkit campaign fuzz/campaign.rb --duration 60s --detach --monitor-port 8080
-fuzzkit campaign fuzz/campaign.rb attach   # live tmux fleet dashboard
+fuzzkit campaign fuzz/campaign.rb attach   # live LibAFL SQLite TUI dashboard
 fuzzkit campaign fuzz/campaign.rb stats    # exec/s, coverage & crashes
 ```
 

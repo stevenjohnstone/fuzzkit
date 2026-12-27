@@ -132,7 +132,7 @@ module FuzzSankey
         lbl = raw_id == "corpus" ? "initial corpus" : raw_id.to_s
         { label: lbl, sub: "seed origin", color: color_for(raw_id, layer_kind: :origin, topo: eff_topo) }
       when :worker
-        { label: raw_id.to_s, sub: "AFL++ worker", color: color_for(raw_id, layer_kind: :worker, topo: eff_topo) }
+        { label: raw_id.to_s, sub: "LibAFL worker", color: color_for(raw_id, layer_kind: :worker, topo: eff_topo) }
       when :category
         { label: raw_id.to_s.sub(/\Adiff_parse_y:\s*/, "diff: "), sub: "invariant / reason", color: color_for(raw_id, layer_kind: :category, topo: eff_topo) }
       when :cluster

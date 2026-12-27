@@ -475,7 +475,7 @@ module FuzzMonitor
           <div class="kpi-card">
             <div class="kpi-label">Max Queue Size</div>
             <div class="kpi-value">#{RubyFuzzerReport::Helpers.format_int(fleet[:fleet_max_corpus])}</div>
-            <div class="kpi-sub">#{avg_stab ? format('Avg stability %.1f%%', avg_stab) : 'across AFL++ workers'}</div>
+            <div class="kpi-sub">#{avg_stab ? format('Avg stability %.1f%%', avg_stab) : 'across LibAFL workers'}</div>
           </div>
           <div class="kpi-card">
             <div class="kpi-label">Saved Crashes</div>

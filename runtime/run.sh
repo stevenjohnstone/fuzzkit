@@ -42,7 +42,6 @@ WORKER_LOGS_DIR="$LOGS_DIR/workers"
 RUN_LOG="$LOGS_DIR/run.log"
 SESSION="fuzzer"
 KILL_SH="./runtime/kill.sh"
-STATUS_RB="./runtime/status.rb"
 TOPOLOGY_RB="./bin/topology.rb"
 
 mkdir -p "$AFL_DIR" "$LOGS_DIR" "$WORKER_LOGS_DIR"
@@ -141,9 +140,6 @@ ruby ./runtime/provenance.rb snapshot "$BUILD_DIR" "$BIN_DIR" "$SNAPSHOT_DIR" ||
 if [ -e "$SNAPSHOT_DIR/runtime/kill.sh" ]; then
     KILL_SH="$SNAPSHOT_DIR/runtime/kill.sh"
 fi
-if [ -f "$SNAPSHOT_DIR/runtime/status.rb" ]; then
-    STATUS_RB="$SNAPSHOT_DIR/runtime/status.rb"
-fi
 if [ -f "$SNAPSHOT_DIR/bin/topology.rb" ]; then
     TOPOLOGY_RB="$SNAPSHOT_DIR/bin/topology.rb"
 fi
@@ -157,7 +153,6 @@ trap 'cleanup EXIT' EXIT
 LAUNCH_JSON="$FUZZ_DIR/.launch.plan.json"
 ruby "$TOPOLOGY_RB" plan-launch --build-dir "$BUILD_DIR" --fuzz-dir "$FUZZ_DIR" --corpus-dir "$CORPUS_DIR" --bin-dir "$BIN_DIR" > "$LAUNCH_JSON" || exit $?
 
-PRIMARY_AFL_DIR="$(ruby -rjson -e 'puts JSON.parse(File.read(ARGV[0])).fetch("primary_afl_dir")' "$LAUNCH_JSON")" || exit $?
 GEN_SEEDS_DIRS="$(ruby -rjson -e 'puts JSON.generate(JSON.parse(File.read(ARGV[0])).fetch("generator_seeds_dirs", []))' "$LAUNCH_JSON")" || exit $?
 GEN_SEEDS_MAP="$(ruby -rjson -e 'puts JSON.generate(JSON.parse(File.read(ARGV[0])).fetch("generator_seeds_map", {}))' "$LAUNCH_JSON")" || exit $?
 LIVE_TRIAGE_ENABLED="$(ruby -rjson -e 'lt = JSON.parse(File.read(ARGV[0]))["live_triage"] || {}; puts(lt["enabled"] ? "1" : "0")' "$LAUNCH_JSON")" || exit $?

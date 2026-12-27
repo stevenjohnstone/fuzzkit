@@ -261,7 +261,7 @@ module RubyFuzzerReport
       end.join("\n")
 
       groups_html = +""
-      groups_html << %(<optgroup label="AFL++ Fuzzers (#{afl_fuzzers.size})">\n#{afl_worker_options}\n</optgroup>\n) if afl_fuzzers.any?
+      groups_html << %(<optgroup label="LibAFL Fuzzers (#{afl_fuzzers.size})">\n#{afl_worker_options}\n</optgroup>\n) if afl_fuzzers.any?
 
       <<~HTML
         <div class="worker-nav" id="worker-nav-wrap">
@@ -361,7 +361,7 @@ module RubyFuzzerReport
 
         <div class="kpi-grid">
           <div class="kpi-card">
-            <div class="kpi-label">AFL++ Map Coverage</div>
+            <div class="kpi-label">Edge Map Coverage</div>
             <div class="kpi-value">#{format("%.2f%%", f[:bitmap_cvg])}</div>
             <div class="kpi-sub">#{Helpers.format_int(f[:edges_found])}#{f[:total_edges] > 0 ? " / #{Helpers.format_int(f[:total_edges])}" : ""} edges</div>
           </div>
@@ -639,7 +639,7 @@ module RubyFuzzerReport
                 <div class="kpi-card">
                   <div class="kpi-label">Max Queue Size</div>
                   <div class="kpi-value">#{Helpers.format_int(fleet[:fleet_max_corpus])}</div>
-                  <div class="kpi-sub">across AFL++ workers</div>
+                  <div class="kpi-sub">across LibAFL workers</div>
                 </div>
                 <div class="kpi-card">
                   <div class="kpi-label">Saved Crashes</div>
