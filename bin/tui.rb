@@ -188,7 +188,7 @@ module FuzzKitTuiHub
     end
 
     camp = run["campaign"].to_s.strip
-    return "/ruby-fuzzer/tmp/fuzz-#{camp}" unless camp.empty?
+    return "/ruby-fuzzer/tmp/fuzz-#{camp.tr('_', '-')}" unless camp.empty?
 
     nil
   end
@@ -217,10 +217,30 @@ module FuzzKitTuiHub
     remaining = timeout_sec - elapsed
     return nil if remaining <= 0.15
 
-    find_script = <<~SH.tr("\n", " ").strip
+    find_script = <<~'SH'.tr("\n", " ").strip
       db=$(ls -t /ruby-fuzzer/tmp/*/corpus.db /ruby-fuzzer/tmp/fuzz/corpus.db /work/.fuzzkit/*/corpus.db 2>/dev/null | head -n 1);
-      [ -n "$db" ] && exec /usr/local/bin/fuzzkit-libafl snapshot "$(dirname "$db")";
-      exit 1
+      [ -z "$db" ] && exit 1;
+      /usr/local/bin/fuzzkit-libafl snapshot "$(dirname "$db")" 2>/dev/null && exit 0;
+      ruby -rsqlite3 -rjson -e '
+        db = SQLite3::Database.new(ARGV[0], readonly: true, results_as_hash: true); db.busy_timeout = 1000;
+        now = Time.now.to_i; ws = db.execute("SELECT * FROM worker_stats");
+        st = ws.map { |w| w["start_time"].to_i }.select(&:positive?);
+        cl = db.execute("SELECT status, COUNT(*) AS c FROM clusters GROUP BY status") rescue [];
+        cr = db.get_first_value("SELECT COUNT(*) FROM crashes").to_i rescue 0;
+        puts JSON.generate({
+          "db_ready" => true,
+          "workers_total" => ws.size,
+          "workers_alive" => ws.count { |w| (now - w["updated_at"].to_i) <= 60 },
+          "uptime_sec" => st.empty? ? 0 : [now - st.min, 0].max,
+          "total_execs" => ws.sum { |w| w["execs"].to_i },
+          "fleet_eps" => ws.sum { |w| w["execs_per_sec"].to_f },
+          "max_edges" => ws.map { |w| w["edges"].to_i }.max || 0,
+          "open_clusters" => cl.select { |r| r["status"].to_s.downcase == "open" }.sum { |r| r["c"].to_i },
+          "fixed_clusters" => cl.select { |r| r["status"].to_s.downcase == "fixed" }.sum { |r| r["c"].to_i },
+          "total_crashes" => cr.positive? ? cr : ws.sum { |w| w["crashes"].to_i },
+          "total_rss_kb" => ws.sum { |w| w["rss_kb"].to_i }
+        })
+      ' "$db"
     SH
     cmd = rt.exec_cmd(cname, ["sh", "-c", find_script])
     out, _err, ok = capture_with_timeout(cmd, timeout_sec: remaining)
@@ -245,7 +265,7 @@ module FuzzKitTuiHub
       snap["fleet_eps"] = workers.sum { |w| w["execs_per_sec"].to_f }
       snap["max_edges"] = workers.map { |w| w["edges"].to_i }.max || 0
       snap["total_rss_kb"] = workers.sum { |w| w["rss_kb"].to_i }
-      started_vals = workers.map { |w| w["started_at"].to_i }.select(&:positive?)
+      started_vals = workers.map { |w| w["start_time"].to_i }.select(&:positive?)
       snap["uptime_sec"] = started_vals.empty? ? nil : [now - started_vals.min, 0].max
     rescue SQLite3::Exception
       nil
