@@ -5,8 +5,9 @@ All 55 built-in campaigns in [`campaigns/`](../campaigns/) are executable Ruby s
 ```bash
 ./campaigns/<name>.rb validate          # schema-validate compiled Topology IR
 ./campaigns/<name>.rb build             # sync targets, compile fuzzers & C gen_render plugins in a container
-./campaigns/<name>.rb run -d            # launch fuzzkit-libafl fleet in background
-./campaigns/<name>.rb attach | stats    # attach to live LibAFL SQLite TUI dashboard or print summary
+./campaigns/<name>.rb run -d            # launch fuzzkit-libafl fleet in a hermetic ext4 volume (<campaign>-<adj>-<noun> run ID; --no-hermetic for bind mount)
+./campaigns/<name>.rb attach | stats    # attach to 5-tab ratatui TUI (Fleet/Clusters/Stability/Builds/Logs) or print summary
+./bin/campaign.rb tui                   # open host Campaigns Hub TUI across all running/stopped runs & local workspaces
 ./campaigns/<name>.rb monitor           # launch host-side HTTP monitor proxy (reads corpus.db)
 ./campaigns/<name>.rb report            # triage + HTML report + LLVM coverage
 ./campaigns/<name>.rb inspect           # inspect deduplicated crash clusters

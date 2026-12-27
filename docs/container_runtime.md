@@ -37,7 +37,7 @@ fuzzkit fuzz harness.rb --runtime docker           # explicit override
 | `FUZZ_IN_CONTAINER` | `1` (injected on `container`) | Lets `Campaign.in_docker?` detect execution inside runtimes that do not create `/.dockerenv` or `/run/.containerenv`. |
 | `FUZZ_TMPFS_FLAGS` | `--tmpfs /tmp:rw,exec,mode=1777` | Tmpfs mount flags passed to `run_cmd`. |
 | `FUZZ_CCACHE_VOLUME` | `ruby-fuzzer-ccache` | Named volume mounted at `/ccache` when `FUZZ_CCACHE != 0`. |
-| `FUZZ_HERMETIC` | `0` | Set to `1` (or pass `--hermetic`) to use a per-run named volume instead of a host bind mount. |
+| `FUZZ_HERMETIC` | `1` | Enabled by default: uses a per-run named volume with a Docker-style `<campaign>-<adj>-<noun>` run ID (e.g. `cbor-hybrid-swift-otter`) instead of a host bind mount. Pass `--no-hermetic` or set `FUZZ_HERMETIC=0` to opt into host bind mounts. |
 | `FUZZ_VOLUME_SIZE` | `64G` | Sparse volume size passed via `-s` on Apple `container` (headroom for build artifacts, LLVM coverage profiles, and SQLite `corpus.db`; `docker`/`podman` grow dynamically). |
 | `FUZZ_SHARED_CACHE` | `1` | Mount shared `ruby-fuzzer-cache` volume at `/ruby-fuzzer/tmp/ruby-afl-cache` in hermetic mode. |
 
@@ -56,12 +56,17 @@ fuzzkit fuzz harness.rb --runtime docker           # explicit override
 
 Workspace storage (`runtime/lib/campaign/workspace_backend.rb`) is orthogonal to `ContainerRuntime` — every runtime supports both modes:
 
-- **Bind-mount (default)**: mounts the local repo at `/ruby-fuzzer`. Zero push/pull overhead and immediate edits.
-- **Hermetic volume (`--hermetic` / `FUZZ_HERMETIC=1`)**: creates a dedicated named volume `ruby-fuzz-run-<run_id>` mounted at `/ruby-fuzzer` (plus optional shared `ruby-fuzzer-ccache` and `ruby-fuzzer-cache` volumes) with **zero host bind mounts**. Only the allowlisted framework directories (~5 MB / ~1 MB gzipped) and any external local `dir:` sources are streamed via `tar` into the volume — `bugs/`, `.git/`, `tmp/`, and `build/` are never uploaded. This unlocks remote `DOCKER_HOST=ssh://...` hosts, concurrent runs of the same campaign, and native Linux ext4 I/O on macOS.
+- **Hermetic volume (default; `FUZZ_HERMETIC=1`)**: creates a dedicated named volume `ruby-fuzz-run-<run_id>` with a human-readable Docker-style `<campaign>-<adj>-<noun>` run ID (e.g. `cbor-hybrid-swift-otter`) mounted at `/ruby-fuzzer` (plus optional shared `ruby-fuzzer-ccache` and `ruby-fuzzer-cache` volumes) with **zero host bind mounts**. Only the allowlisted framework directories (~5 MB / ~1 MB gzipped) and any external local `dir:` sources are streamed via `tar` into the volume — `bugs/`, `.git/`, `tmp/`, and `build/` are never uploaded. This unlocks remote `DOCKER_HOST=ssh://...` hosts, concurrent runs of the same campaign, and native Linux ext4 I/O on macOS.
+- **Bind-mount (`--no-hermetic` / `FUZZ_HERMETIC=0`)**: mounts the local repo at `/ruby-fuzzer`. Zero push/pull overhead and immediate edits.
 
 ```bash
-# Start a hermetic detached run (prints the generated run ID; pass --monitor-port to publish and auto-start bin/monitor.rb)
-./bin/campaign.rb run campaigns/psych_hybrid.rb --hermetic --detach --monitor-port 8080
+# Start a detached run — hermetic ext4 volume by default (prints a <campaign>-<adj>-<noun> run ID;
+# pass --no-hermetic or FUZZ_HERMETIC=0 to opt into a host bind mount)
+./bin/campaign.rb run campaigns/psych_hybrid.rb --detach --monitor-port 8080
+
+# Open the host Campaigns Hub TUI (discovers all running/stopped runs & local workspaces;
+# Enter drills into the 5-tab ratatui TUI; x stop, t triage, m monitor, d delete)
+./bin/campaign.rb tui
 
 # List all hermetic runs (running and stopped)
 ./bin/campaign.rb runs

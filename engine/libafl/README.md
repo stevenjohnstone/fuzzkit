@@ -7,6 +7,14 @@ For empirical benchmarks and the rationale for replacing `afl-fuzz` with `fuzzki
 ## Architecture
 
 - **Storage (`src/store.rs`)**: Single SQLite WAL database (`corpus.db`) with content-addressed `blobs` (SHA-256 deduplicated), `builds` (`binary_sha256`, `fuzzer`, `fuzzkit_commit`, `target_versions`), `entries` (corpus entries with `sync_group`, `build_id`, `trace_hash`, `unstable_edges`, `unstable_edge_ids`, `quarantined`, indexed on `(build_id, trace_hash)`), `crashes` (`state` = `'new'`/`'triaged'`/`'promoted'`, `found_build_id`, `verified_build_id`, `cluster_id`), `clusters` (`signature`, `status` = `'open'`/`'fixed'`, `fixed_build_id`, `smallest_sha256`, `minimized_sha256`), `worker_stats` (live snapshot every 2s), and `stats_history` (10s time-series). Eliminates ext4 inode exhaustion (~1k total files vs ~200k–600k for 16–18 AFL++ queues).
+- **Interactive 5-Tab `ratatui` TUI & Workspace Snapshot (`src/tui.rs`)**:
+  - `fuzzkit-libafl tui [dir]` takes a single optional positional workspace path (auto-discovering `corpus.db`, `logs/`, and campaign title; launched automatically by `./campaigns/<name>.rb attach` and `fuzzkit campaign <file> attach`) and renders five live tabs directly from `corpus.db`:
+    1. **`[1] Fleet`**: live exec/s & coverage sparklines, sortable worker table, and `Enter` **Worker Detail** drill-down.
+    2. **`[2] Clusters`**: deduplicated crash cluster list with hex/UTF-8 reproducer preview and `sample_output`.
+    3. **`[3] Stability`**: unstable-edge diagnostics with `Enter` ASCII/hex unstable input preview.
+    4. **`[4] Builds`**: build provenance (`binary_sha256`, `fuzzkit_commit`) and pretty-printed `target_versions`.
+    5. **`[5] Logs`**: live tailing of `libafl.log` / `live_triage.log`.
+  - `fuzzkit-libafl snapshot [dir]` takes the same optional positional workspace path and prints a compact JSON summary of `corpus.db`, powering live metrics discovery in the host Campaigns Hub TUI (`bin/tui.rb`, `./bin/campaign.rb tui`, `fuzzkit tui`).
 - **Execution (`src/worker.rs`)**: `ForkserverExecutor::build_dynamic_map` negotiates the exact target `FS_OPT_MAPSIZE` and `__AFL_FUZZ_TESTCASE_BUF` shared-memory persistent mode (`__AFL_LOOP`), falling back to `/dev/shm`-backed stdin files for non-persistent targets (`cruby_exec`).
 - **Broker-to-Broker (B2B) LLMP Sync (`--peer-broker`)**: Built with `libafl_bolts`'s `llmp_bind_public` feature so brokers can peer across containers or hosts via `--peer-broker HOST:PORT` (alias `--remote-broker-addr`), sharing interesting testcases and metadata over TCP in addition to local shared-memory LLMP.
 - **Guided Stages**:

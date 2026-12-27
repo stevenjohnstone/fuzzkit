@@ -45,10 +45,10 @@ For the full walkthrough—including **real before/after Prism AST instrumentati
 
 ## Highlights
 
-- **Observability & Interactive Reports**: Attach directly to the live LibAFL-native SQLite TUI dashboard (`runtime/status.rb`: Page 1 Overview + Page 2 Diagnostics & live `CLUSTERS`, no `tmux`), open the host-side HTTP monitor proxy (`--monitor-port 8080` or `./campaigns/<name>.rb monitor`), query the single SQLite WAL `corpus.db` (`blobs`, `builds`, `entries`, `crashes`, `clusters`, `worker_stats`, `stats_history`), scale across nodes with distributed B2B LLMP (`--peer-broker <host:port>`), record host/VM telemetry (`sys_metrics.jsonl`), and generate a self-contained HTML report with progressive LLVM coverage, worker detail, and Sankey sync-yield graphs.
+- **Observability & Interactive Reports**: Attach directly to the interactive 5-tab Rust `ratatui` TUI (`fuzzkit-libafl tui`, launched by `attach`: `[1] Fleet` with live sparklines, sortable workers & `Enter` Worker Detail; `[2] Clusters` with crash list, hex/UTF-8 reproducer preview & `sample_output`; `[3] Stability` with `Enter` ASCII/hex unstable input preview; `[4] Builds` provenance & pretty-printed target versions; `[5] Logs` — no `tmux`), manage all running & stopped campaigns from the host **Campaigns Hub TUI** (`./bin/tui.rb`, `./bin/campaign.rb tui`, or `fuzzkit tui`, using `fuzzkit-libafl snapshot` with `Enter` drill-down and interactive `x` stop / `t` triage / `m` monitor / `d` delete actions), open the host-side HTTP monitor proxy (`--monitor-port 8080` or `./campaigns/<name>.rb monitor`), store all corpus, provenance, crash, cluster, and fleet metrics in a single SQLite WAL `corpus.db` (`blobs`, `builds`, `entries`, `crashes`, `clusters`, `worker_stats`, `stats_history`), scale across nodes with distributed B2B LLMP (`--peer-broker <host:port>`), record host/VM telemetry (`sys_metrics.jsonl`), and generate a self-contained HTML report with progressive LLVM coverage, worker detail, and Sankey sync-yield graphs.
 - **Declarative DSLs & In-Process C `gen_render` Plugins**: Define multi-sanitizer topologies in a concise Ruby Campaign DSL. All 15 hybrid campaigns load 14 native C `gen_render` shared-library plugins (`lib*_gen.so`, auto-built by `bin/topology.rb build`) inside `fuzzkit-libafl`'s `BytecodePluginMutator` to render XML, JSON, YAML, CBOR, MsgPack, HTTP/1.1, ZIP, TAR, SAML, JWT, GraphQL, Liquid, JMESPath, and DOM inputs at native speed and broadcast them over zero-copy LLMP—alongside the standalone [`libprismmutator.so`](libprismmutator/README.md) AST mutator for Ruby source code.
 - **Automatic Triage, Clustering & Bisection**: `live_triage.rb` continuously deduplicates crashes while a campaign runs; post-run triage replays across sanitizers, minimizes inputs with `afl-tmin` / `halfempty`, clusters root causes using UPGMA over coverage edges and stack frames, and automates `git bisect`.
-- **Native Apple `container` + Hermetic `ext4` Volumes**: Auto-detects **Apple `container`** (`Virtualization.framework`), **Docker**, or **Podman** (with a pluggable adapter contract for custom VMs). Passing `--hermetic` runs inside an isolated per-run `ext4` volume with zero host bind mounts—**33.6× faster** file churn than Docker Desktop bind mounts on Apple Silicon (e.g. **~670k exec/s** on 16-worker `json_hybrid`). See [`docs/container_runtime.md`](docs/container_runtime.md).
+- **Native Apple `container` + Hermetic `ext4` Volumes**: Auto-detects **Apple `container`** (`Virtualization.framework`), **Docker**, or **Podman** (with a pluggable adapter contract for custom VMs). Campaigns default to an isolated hermetic per-run `ext4` volume with Docker-style `<campaign>-<adj>-<noun>` run IDs (e.g. `cbor-hybrid-swift-otter`) and zero host bind mounts—**33.6× faster** file churn than Docker Desktop bind mounts on Apple Silicon (e.g. **~670k exec/s** on 16-worker `json_hybrid`). Pass `--no-hermetic` (or `FUZZ_HERMETIC=0`) to opt into host bind mounts. See [`docs/container_runtime.md`](docs/container_runtime.md).
 - **Star-Topology Differential Fuzzing**: Compare multiple Ruby implementations against a neutral C oracle (`Ox` / `Nokogiri` / `REXML` vs. `libexpat`; `URI` / `Addressable` vs. `uriparser`; `Net::HTTP` vs. `llhttp`; `Prism` vs. CRuby `parse.y`) with automatic per-parser blame.
 
 ![Live HTTP fleet monitor auto-started via --monitor-port showing 16 workers at ~624k exec/s](docs/monitor_demo.gif)
@@ -59,7 +59,7 @@ For the full walkthrough—including **real before/after Prism AST instrumentati
 
 ## Quick Start
 
-**Requirements:** **Ruby 3.3+** and a container runtime — on Apple Silicon, just [**Apple `container`**](https://github.com/apple/container) or **Docker** (on Linux, **Docker** or **Podman**). Everything else (`fuzzkit-libafl` prebuilt at `/usr/local/bin/fuzzkit-libafl`, AFL++ LLVM compiler instrumentation `afl-clang-fast`/`afl-clang-lto`, LLVM 20, prebuilt Ruby 4.1.0 `nosan`/`asan`, `halfempty`, and the campaign runtime) ships inside `ghcr.io/stevenjohnstone/fuzzkit` (and CRuby/VM campaigns layer `container/Containerfile.cruby` automatically).
+**Requirements:** **Ruby 3.3+** (with the native `sqlite3` gem, installed automatically with `fuzzkit` and preinstalled in `ruby-fuzzer:latest`) and a container runtime — on Apple Silicon, just [**Apple `container`**](https://github.com/apple/container) or **Docker** (on Linux, **Docker** or **Podman**). Everything else (`fuzzkit-libafl` prebuilt at `/usr/local/bin/fuzzkit-libafl`, AFL++ LLVM compiler instrumentation `afl-clang-fast`/`afl-clang-lto`, LLVM 20, prebuilt Ruby 4.1.0 `nosan`/`asan`, `halfempty`, and the campaign runtime) ships inside `ghcr.io/stevenjohnstone/fuzzkit` (and CRuby/VM campaigns layer `container/Containerfile.cruby` automatically).
 
 ### Fuzz Your Own Project with `fuzzkit`
 
@@ -112,7 +112,8 @@ Run it with the live HTTP monitor (`http://127.0.0.1:8080`):
 
 ```bash
 fuzzkit campaign fuzz/campaign.rb --duration 10m --detach --monitor-port 8080
-fuzzkit campaign fuzz/campaign.rb attach     # live LibAFL SQLite TUI dashboard
+fuzzkit campaign fuzz/campaign.rb attach     # interactive 5-tab ratatui TUI dashboard
+fuzzkit tui                                  # host Campaigns Hub TUI (all runs & workspaces)
 fuzzkit campaign fuzz/campaign.rb stats      # exec/s, coverage & crashes
 fuzzkit campaign fuzz/campaign.rb stop       # stops and writes HTML report under .fuzzkit/campaign/report/
 ```
@@ -124,14 +125,16 @@ fuzzkit campaign fuzz/campaign.rb stop       # stops and writes HTML report unde
 git clone https://github.com/stevenjohnstone/fuzzkit.git
 cd fuzzkit
 
-# 2. Launch a hermetic campaign (pulls ghcr.io/stevenjohnstone/fuzzkit:v0.1.0 automatically;
-#    pass FUZZ_IMAGE_PULL=0 to build locally, or run `./bin/campaign.rb docker-build --force`) with live HTTP dashboard at http://127.0.0.1:8080:
-./campaigns/json_hybrid.rb run --hermetic --duration 1h --detach --monitor-port 8080
-./campaigns/xml_hybrid.rb  run --hermetic --duration 1h --detach   # Ox + Nokogiri + REXML vs libexpat
-./campaigns/prism.rb       run --hermetic --duration 2h --detach   # Prism memory safety & parse.y diff
+# 2. Launch a campaign — defaults to an isolated hermetic ext4 volume with a
+#    <campaign>-<adj>-<noun> run ID (pass --no-hermetic for host bind mounts;
+#    pulls ghcr.io/stevenjohnstone/fuzzkit:v0.1.0 automatically, or FUZZ_IMAGE_PULL=0 to build locally):
+./campaigns/json_hybrid.rb run --duration 1h --detach --monitor-port 8080
+./campaigns/xml_hybrid.rb  run --duration 1h --detach   # Ox + Nokogiri + REXML vs libexpat
+./campaigns/prism.rb       run --duration 2h --detach   # Prism memory safety & parse.y diff
 
 # 3. Observe and inspect (auto-targets the sole running hermetic run, or pass --run-id ID)
-./campaigns/json_hybrid.rb attach          # attach to live LibAFL SQLite TUI dashboard
+./bin/campaign.rb tui                      # host Campaigns Hub TUI (Enter drills into 5-tab ratatui TUI)
+./campaigns/json_hybrid.rb attach          # attach directly to 5-tab ratatui TUI dashboard
 ./campaigns/json_hybrid.rb monitor         # launch host-side HTTP monitor proxy
 ./campaigns/json_hybrid.rb status          # fleet exec/s, coverage & crash summary
 ./campaigns/json_hybrid.rb inspect -- --samples 1
@@ -155,7 +158,7 @@ Harnesses, seed corpora, and Prism-extracted dictionaries developed locally can 
 | :--- | :--- | :--- |
 | **Why LibAFL? (Engine & Performance)** | [`docs/performance.md`](docs/performance.md) · [`engine/libafl/README.md`](engine/libafl/README.md) | Empirical benchmarks vs. `afl-fuzz`, dynamic map sizing, `FastCalibrationStage`/`TrimStage`/`CmpLogStage`/`GeneralizationStage`, zero-copy LLMP sync, SQLite WAL `corpus.db`, C `gen_render` plugins, and memory footprint. |
 | **How It Works (Obstacle Course)** | [`docs/obstacle_course.md`](docs/obstacle_course.md) | Real before/after Prism AST instrumentation, autodict + CmpLog, IJON comment directives, and how Ruby + C extensions share one AFL++ bitmap. |
-| **Fuzzing Your Own Ruby Code** | [`gems/fuzzkit/README.md`](gems/fuzzkit/README.md) | Campaign quick start, `FuzzKit.instrument`, `FuzzKit.source` (local/gem/git), `DataProvider`, `BytecodeVM`, C-ext SanitizerCoverage, and CLI reference (`init`, `campaign`, `fuzz`, `run`, `triage`, `tmin`, `status`, `cov`). |
+| **Fuzzing Your Own Ruby Code** | [`gems/fuzzkit/README.md`](gems/fuzzkit/README.md) | Campaign quick start, `FuzzKit.instrument`, `FuzzKit.source` (local/gem/git), `DataProvider`, `BytecodeVM`, C-ext SanitizerCoverage, and CLI reference (`init`, `campaign`, `fuzz`, `run`, `triage`, `tmin`, `status`, `tui`, `cov`). |
 | **Campaign Catalog** | [`docs/campaigns.md`](docs/campaigns.md) | 55 built-in campaigns across Prism, CRuby, mruby, ZRuby, Ruby stdlib (`URI`, `Net::HTTP`, `Date`, `JSON`, `Psych`, `OpenSSL`, `RubyGems`), and C-extension gems. |
 | **Distributed Multi-Node Campaigns** | [`docs/distributed_campaigns.md`](docs/distributed_campaigns.md) | Broker-to-broker LLMP sync (`--peer-broker <host:port>` / `llmp_bind_public`), SQLite WAL federation, and cross-arch fleets. |
 | **Container & VM Runtimes** | [`docs/container_runtime.md`](docs/container_runtime.md) | Auto-detection (Apple `container` → `docker`), `podman`, hermetic `ext4` volumes, bind-mount vs. `ext4` benchmarks, and the custom adapter contract. |

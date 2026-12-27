@@ -4,7 +4,8 @@ Top-level executables for running campaigns, observing live fleets, linting, and
 
 | Script | Purpose |
 | :--- | :--- |
-| [`campaign.rb`](campaign.rb) | Primary campaign orchestrator (`run`, `attach`, `status`, `stats`, `logs`, `stop`, `report`, `monitor`, `runs`, `pull`, `rm-run`, `exec`, `validate`, `build`, `sync`, `inspect`). `./campaigns/<name>.rb monitor` provides a first-class host-side proxy to the live HTTP dashboard. |
+| [`campaign.rb`](campaign.rb) | Primary campaign orchestrator (`run`, `tui`, `attach`, `status`, `stats`, `logs`, `stop`, `report`, `monitor`, `runs`, `pull`, `rm-run`, `exec`, `validate`, `build`, `sync`, `inspect`). `run` defaults to an isolated hermetic `ext4` volume with `<campaign>-<adj>-<noun>` run IDs (pass `--no-hermetic` / `FUZZ_HERMETIC=0` for bind mounts); `attach` launches the interactive 5-tab Rust `ratatui` TUI (`fuzzkit-libafl tui`); `monitor` provides a host-side proxy to the live HTTP dashboard. |
+| [`tui.rb`](tui.rb) | Host **Campaigns Hub TUI** (also invoked via `./bin/campaign.rb tui` and `fuzzkit tui`). Auto-discovers all running & stopped hermetic containers/volumes and local workspaces, pulls live metrics via `fuzzkit-libafl snapshot`, drills straight into the 5-tab `ratatui` TUI on `Enter`, and supports interactive actions: `x` (stop), `t` (triage now), `m` (monitor proxy), and `d` (delete stopped volume) with `[y/N]` confirmation. |
 | [`topology.rb`](topology.rb) | Compiles and validates campaign topologies (`validate`, `compile`, `plan`, `paths`, `plan-launch`, `build`), including auto-building C `gen_render` plugins (`harnesses/*/*_plugin.c` → `lib*_gen.so`). |
 | [`monitor.rb`](monitor.rb) | Live HTTP fleet dashboard reading SQLite `corpus.db` (`worker_stats`, `stats_history`, `entries`); auto-started when `--monitor-port` is passed to `run`, or launched via `./campaigns/<name>.rb monitor`. |
 | [`lint.rb`](lint.rb) | Repository linter: ShellCheck, RuboCop, coding standards, require safety, and topology validation. |
@@ -18,4 +19,6 @@ Top-level executables for running campaigns, observing live fleets, linting, and
 | [`stability_check.rb`](stability_check.rb) | Instant DB-backed stability diagnostics reading cached calibration columns (`unstable_edges`, `unstable_edge_ids`, `quarantined`) directly from SQLite `corpus.db` and attributing noisy edge IDs back to C/Rust/Ruby functions; pass `--recheck` to force live `afl-showmap` forkserver re-execution. |
 | [`paren.rb`](paren.rb) | Parenthesization helper used when comparing Prism vs. CRuby `parse.y` ASTs. |
 
-> **Note:** `bin/compact.rb` has been removed—`fuzzkit-libafl` stores all corpus inputs in a single SHA-256 deduplicated SQLite WAL database (`corpus.db`), eliminating per-worker queue bloat and compaction pauses.
+> **Notes:**
+> - All Ruby tools (`bin/`, `report/`, `triage/`, `runtime/status.rb`, `gems/fuzzkit`) query `corpus.db` directly via the `sqlite3` Ruby gem.
+> - `bin/compact.rb` has been removed—`fuzzkit-libafl` stores all corpus inputs in a single SHA-256 deduplicated SQLite WAL database (`corpus.db`), eliminating per-worker queue bloat and compaction pauses.

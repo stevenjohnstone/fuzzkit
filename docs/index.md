@@ -258,14 +258,15 @@ Plenty of great fuzzers are rarely used simply because they are painful to set u
 
 To make fuzzing something a Ruby maintainer will actually run on a Tuesday afternoon, we packaged the entire stack into two pieces:
 
-**1. One prebuilt container image + hermetic `ext4` volumes:** `fuzzkit-libafl`, AFL++ LLVM passes, sanitizers, and prebuilt Ruby 4.1.0 binaries ship inside `ghcr.io/stevenjohnstone/fuzzkit`. The CLI auto-detects **Apple `container`** (`Virtualization.framework`), **Docker**, or **Podman**. Passing `--hermetic` runs the fleet inside an isolated per-run `ext4` volume with zero host bind mounts: **33.6× faster** file I/O than Docker Desktop bind mounts on Apple Silicon, paired with a single SQLite WAL `corpus.db` that eliminates queue inode churn.
+**1. One prebuilt container image + hermetic `ext4` volumes by default:** `fuzzkit-libafl`, AFL++ LLVM passes, sanitizers, and prebuilt Ruby 4.1.0 binaries ship inside `ghcr.io/stevenjohnstone/fuzzkit`. The CLI auto-detects **Apple `container`** (`Virtualization.framework`), **Docker**, or **Podman**. Campaign runs default to an isolated hermetic per-run `ext4` volume with Docker-style `<campaign>-<adj>-<noun>` run IDs (e.g. `cbor-hybrid-swift-otter`) and zero host bind mounts (pass `--no-hermetic` or `FUZZ_HERMETIC=0` to opt into bind mounts): **33.6× faster** file I/O than Docker Desktop bind mounts on Apple Silicon, paired with a single SQLite WAL `corpus.db` that eliminates queue inode churn.
 
-**2. The `fuzzkit` gem:** Install `gem install fuzzkit` and fuzz your own gem or C extension directly inside your own repository, with no clone of `fuzzkit` required. Drop in a short `fuzz/harness.rb` and `fuzz/campaign.rb`, and one command gives you the full fleet, direct `attach` to the live LibAFL SQLite TUI dashboard (Overview, Diagnostics & live `CLUSTERS`—no `tmux`), the host-side HTTP monitor proxy (`--monitor-port 8080` or `monitor`), automatic triage, and a self-contained HTML report with progressive LLVM coverage and Sankey sync-yield graphs.
+**2. The `fuzzkit` gem & interactive TUIs:** Install `gem install fuzzkit` and fuzz your own gem or C extension directly inside your own repository, with no clone of `fuzzkit` required. Drop in a short `fuzz/harness.rb` and `fuzz/campaign.rb`, and one command gives you the full fleet, direct `attach` to the interactive 5-tab Rust `ratatui` TUI (`fuzzkit-libafl tui`: `[1] Fleet` with live sparklines & worker detail, `[2] Clusters` with hex/UTF-8 reproducer preview, `[3] Stability` with ASCII/hex unstable input preview, `[4] Builds` provenance, `[5] Logs` — no `tmux`), the host **Campaigns Hub TUI** (`fuzzkit tui` / `./bin/tui.rb`) that discovers all running/stopped containers, volumes, and local workspaces via `fuzzkit-libafl snapshot`, the host-side HTTP monitor proxy (`--monitor-port 8080` or `monitor`), automatic triage, and a self-contained HTML report with progressive LLVM coverage and Sankey sync-yield graphs.
 
 ```shell
 $ gem install fuzzkit
 $ fuzzkit campaign fuzz/campaign.rb --duration 10m --detach --monitor-port 8080
-$ fuzzkit campaign fuzz/campaign.rb attach     # live LibAFL SQLite TUI dashboard
+$ fuzzkit campaign fuzz/campaign.rb attach     # interactive 5-tab ratatui TUI dashboard
+$ fuzzkit tui                                  # host Campaigns Hub TUI (all runs & workspaces)
 $ fuzzkit campaign fuzz/campaign.rb stats      # exec/s, coverage & crashes
 $ fuzzkit campaign fuzz/campaign.rb stop       # triage + HTML report
 ```
