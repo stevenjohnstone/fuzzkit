@@ -805,28 +805,42 @@ module FuzzKitTuiHub
 
     def default_stop(run)
       cname = run["container"]
+      rid = run["run_id"]
       rt = RubyFuzzer::Campaign::ContainerRuntime
-      ok = if rt.respond_to?(:stop_container!)
-             rt.stop_container!(cname)
-           else
-             RubyFuzzer::Campaign.stop_container!(cname, quiet: true)
-           end
-      [!!ok, ok ? "Stopped container '#{cname}'." : "Container '#{cname}' was not running."]
-    rescue StandardError => e
-      [false, "Stop failed: #{e.message}"]
+      Thread.new do
+        ok = if rt.respond_to?(:stop_container!)
+               rt.stop_container!(cname)
+             else
+               RubyFuzzer::Campaign.stop_container!(cname, quiet: true)
+             end
+        if ok
+          set_toast("Stopped '#{rid}' (#{cname}).", level: :ok)
+          refresh!
+        else
+          set_toast("Container '#{cname}' was not running.", level: :warn)
+        end
+      rescue StandardError => e
+        set_toast("Stop failed for '#{rid}': #{e.message}", level: :error)
+      end
+      [true, "Stopping '#{rid}' (#{cname})..."]
     end
 
     def default_delete(run)
       vol = run["volume"]
+      rid = run["run_id"]
       rt = RubyFuzzer::Campaign::ContainerRuntime
-      if rt.respond_to?(:remove_volume!)
-        rt.remove_volume!(vol)
-      else
-        rt.volume_rm(vol)
+      Thread.new do
+        if rt.respond_to?(:remove_volume!)
+          rt.remove_volume!(vol)
+        else
+          rt.volume_rm(vol)
+        end
+        set_toast("Deleted volume '#{vol}' (#{rid}).", level: :ok)
+        refresh!
+      rescue StandardError => e
+        set_toast("Delete failed for '#{rid}': #{e.message}", level: :error)
       end
-      [true, "Deleted volume '#{vol}'."]
-    rescue StandardError => e
-      [false, "Delete failed: #{e.message}"]
+      [true, "Deleting volume '#{vol}'..."]
     end
 
     def default_triage(run)
