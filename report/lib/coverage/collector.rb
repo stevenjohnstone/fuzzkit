@@ -477,46 +477,42 @@ module RubyFuzz
             # 1b. LibAFL SQLite WAL corpus (corpus.db)
             corpus_db = File.join(File.expand_path(ws_dir, repo_root), "corpus.db")
             if File.file?(corpus_db)
+              require "sqlite3"
               libafl_dir = File.join(pwork, "libafl_queue")
               FileUtils.rm_rf(libafl_dir)
               FileUtils.mkdir_p(libafl_dir)
-              py_script = <<~PY
-                import os, sqlite3, sys
-                db_path, out_dir = sys.argv[1], sys.argv[2]
-                workers = [w for w in sys.argv[3:] if w]
-                conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
-                if workers:
-                    ph = ",".join("?" * len(workers))
-                    sql = f"""
-                        SELECT DISTINCT b.rowid, b.sha256, b.data
-                        FROM blobs b
-                        JOIN entries e ON e.sha256 = b.sha256
-                        WHERE e.is_crash = 0 AND e.worker IN ({ph})
-                        ORDER BY b.rowid ASC
-                    """
-                    rows = conn.execute(sql, workers).fetchall()
-                else:
-                    rows = []
-                if not rows:
-                    rows = conn.execute("""
-                        SELECT b.rowid, b.sha256, b.data
-                        FROM blobs b
-                        WHERE NOT EXISTS (SELECT 1 FROM entries e WHERE e.sha256 = b.sha256 AND e.is_crash = 1)
-                        ORDER BY b.rowid ASC
-                    """).fetchall()
-                for idx, (_, sha, data) in enumerate(rows):
-                    hx = sha.hex()[:16] if isinstance(sha, (bytes, bytearray)) else str(idx)
-                    with open(os.path.join(out_dir, f"id:{idx:06d},{hx}"), "wb") as f:
-                        f.write(data)
-                conn.close()
-              PY
-              if system("python3", "-c", py_script, corpus_db, libafl_dir, *pair_workers.map(&:to_s))
-                Dir.children(libafl_dir).sort.each do |fname|
-                  next if fname.start_with?(".")
-                  add_raw_file.call(File.join(libafl_dir, fname), queue_files)
+              begin
+                db = SQLite3::Database.new(corpus_db, readonly: true)
+                db.busy_timeout = 15_000
+                workers = pair_workers.map(&:to_s).reject(&:empty?)
+                rows = if workers.any?
+                         ph = Array.new(workers.size, "?").join(",")
+                         db.execute(
+                           "SELECT DISTINCT b.rowid, b.sha256, b.data FROM blobs b " \
+                           "JOIN entries e ON e.sha256 = b.sha256 " \
+                           "WHERE e.quarantined = 0 AND e.worker IN (#{ph}) ORDER BY b.rowid ASC",
+                           workers
+                         )
+                       else
+                         []
+                       end
+                if rows.empty?
+                  rows = db.execute(
+                    "SELECT DISTINCT b.rowid, b.sha256, b.data FROM blobs b " \
+                    "JOIN entries e ON e.sha256 = b.sha256 " \
+                    "WHERE e.quarantined = 0 ORDER BY b.rowid ASC"
+                  )
                 end
-              else
-                warn "Warning: failed to export LibAFL corpus from #{corpus_db}"
+                rows.each_with_index do |(_rowid, sha, data), idx|
+                  hx = sha.is_a?(String) ? sha.unpack1("H*")[0, 16] : idx.to_s
+                  path = File.join(libafl_dir, format("id:%06d,%s", idx, hx))
+                  File.binwrite(path, data)
+                  add_raw_file.call(path, queue_files)
+                end
+              rescue SQLite3::Exception => e
+                warn "Warning: failed to export LibAFL corpus from #{corpus_db}: #{e.message}"
+              ensure
+                db&.close
               end
             end
 

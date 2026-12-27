@@ -5,6 +5,7 @@ require "digest"
 require "fileutils"
 require "json"
 require "rubygems/package"
+require "sqlite3"
 require "tmpdir"
 require "zlib"
 require_relative "../bin/snapshot_corpus"
@@ -144,11 +145,10 @@ class SnapshotCorpusTest < Minitest::Test
         "workers" => [{ "id" => "zjit-0", "fuzzer" => "fuzz.cruby.diff", "sync_group" => "afl" }]
       }))
 
-      db = File.join(ws, "corpus.db")
-      py = <<~PY
-        import hashlib, sqlite3, sys
-        conn = sqlite3.connect(sys.argv[1])
-        conn.executescript("""
+      db_path = File.join(ws, "corpus.db")
+      db = SQLite3::Database.new(db_path)
+      begin
+        db.execute_batch(<<~SQL)
           CREATE TABLE builds (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             binary_sha256 BLOB NOT NULL,
@@ -201,24 +201,25 @@ class SnapshotCorpusTest < Minitest::Test
             state TEXT NOT NULL DEFAULT 'new',
             exit_signal INTEGER
           );
-        """)
-        for worker, data, quarantined in [
-          ("zjit-0", b"\\x00\\x00\\x03\\x01x = 1\\n", 0),
-          ("zjit-0", b"\\x00\\x00\\x33\\x01x = 1\\n", 0),
-          ("zjit-0", b"\\x00\\x00\\x03\\x01y = 2\\n", 0),
-          ("zjit-0", b"\\x00\\x00\\x03\\x01noisy = 3\\n", 1),
-        ]:
-          h = hashlib.sha256(data).digest()
-          conn.execute("INSERT OR IGNORE INTO blobs VALUES (?, ?, ?)", (h, len(data), data))
-          conn.execute("INSERT INTO entries (sha256, worker, quarantined) VALUES (?, ?, ?)", (h, worker, quarantined))
+        SQL
+        [
+          ["zjit-0", "\x00\x00\x03\x01x = 1\n".b, 0],
+          ["zjit-0", "\x00\x00\x33\x01x = 1\n".b, 0],
+          ["zjit-0", "\x00\x00\x03\x01y = 2\n".b, 0],
+          ["zjit-0", "\x00\x00\x03\x01noisy = 3\n".b, 1]
+        ].each do |worker, data, quarantined|
+          h = SQLite3::Blob.new(Digest::SHA256.digest(data))
+          db.execute("INSERT OR IGNORE INTO blobs VALUES (?, ?, ?)", [h, data.bytesize, SQLite3::Blob.new(data)])
+          db.execute("INSERT INTO entries (sha256, worker, quarantined) VALUES (?, ?, ?)", [h, worker, quarantined])
+        end
 
-        crash_data = b"\\x00\\x00\\x03\\x01boom\\n"
-        ch = hashlib.sha256(crash_data).digest()
-        conn.execute("INSERT OR IGNORE INTO blobs VALUES (?, ?, ?)", (ch, len(crash_data), crash_data))
-        conn.execute("INSERT INTO crashes (sha256, worker, exit_signal) VALUES (?, ?, 11)", (ch, "zjit-0"))
-        conn.commit()
-      PY
-      assert system("python3", "-c", py, db)
+        crash_data = "\x00\x00\x03\x01boom\n".b
+        ch = SQLite3::Blob.new(Digest::SHA256.digest(crash_data))
+        db.execute("INSERT OR IGNORE INTO blobs VALUES (?, ?, ?)", [ch, crash_data.bytesize, SQLite3::Blob.new(crash_data)])
+        db.execute("INSERT INTO crashes (sha256, worker, exit_signal) VALUES (?, ?, 11)", [ch, "zjit-0"])
+      ensure
+        db.close
+      end
 
       res = FuzzSnapshotCorpus.export_snapshot(workspace: ws, out_dir: out)
       assert_equal 2, res[:manifest]["seed_count"]

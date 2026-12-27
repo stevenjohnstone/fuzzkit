@@ -2,8 +2,8 @@
 # frozen_string_literal: true
 
 require "json"
-require "open3"
 require "rbconfig"
+require "sqlite3"
 
 module RubyFuzzer
   # LibAFL-native terminal dashboard backed by SQLite `corpus.db`.
@@ -20,92 +20,6 @@ module RubyFuzzer
     RESET = "\e[0m"
 
     ALIVE_THRESHOLD_SEC = 30
-
-    SQLITE_QUERY_PY = <<~PY
-      import json, sqlite3, sys
-
-      db_path = sys.argv[1]
-      conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2.0)
-      conn.row_factory = sqlite3.Row
-
-      tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-
-      workers = []
-      if "worker_stats" in tables:
-          cols = {r[1] for r in conn.execute("PRAGMA table_info(worker_stats)")}
-          has_st = "start_time" in cols
-          has_ms = "map_size" in cols
-          has_rss = "rss_kb" in cols
-          has_stab = "stability" in cols
-          for r in conn.execute("SELECT * FROM worker_stats ORDER BY worker ASC"):
-              workers.append({
-                  "worker": r["worker"],
-                  "start_time": int(r["start_time"]) if has_st and r["start_time"] is not None else 0,
-                  "map_size": int(r["map_size"]) if has_ms and r["map_size"] is not None else 0,
-                  "execs": int(r["execs"] or 0),
-                  "execs_per_sec": float(r["execs_per_sec"] or 0.0),
-                  "corpus_count": int(r["corpus_count"] or 0),
-                  "edges": int(r["edges"] or 0),
-                  "crashes": int(r["crashes"] or 0),
-                  "timeouts": int(r["timeouts"] or 0),
-                  "stability": float(r["stability"]) if has_stab and r["stability"] is not None else None,
-                  "rss_kb": int(r["rss_kb"]) if has_rss and r["rss_kb"] is not None else 0,
-                  "updated_at": int(r["updated_at"] or 0),
-              })
-
-      entry_aggs = {}
-      if "entries" in tables:
-          ecols = {r[1] for r in conn.execute("PRAGMA table_info(entries)")}
-          unstable_expr = "SUM(CASE WHEN unstable_edges > 0 THEN 1 ELSE 0 END)" if "unstable_edges" in ecols else "0"
-          quar_expr = "SUM(quarantined)" if "quarantined" in ecols else "0"
-          for r in conn.execute(
-              f"SELECT worker, {unstable_expr} AS unstable_cnt, {quar_expr} AS quarantined_cnt "
-              "FROM entries GROUP BY worker"
-          ):
-              entry_aggs[r["worker"]] = {
-                  "unstable_cnt": int(r["unstable_cnt"] or 0),
-                  "quarantined_cnt": int(r["quarantined_cnt"] or 0),
-              }
-
-      unique_blobs = 0
-      if "blobs" in tables:
-          unique_blobs = int(conn.execute("SELECT COUNT(*) FROM blobs").fetchone()[0])
-
-      open_clusters = 0
-      fixed_clusters = 0
-      clusters = []
-      if "clusters" in tables:
-          for r in conn.execute("SELECT status, COUNT(*) AS cnt FROM clusters GROUP BY status"):
-              st = (r["status"] or "open").lower()
-              if st == "open":
-                  open_clusters += int(r["cnt"] or 0)
-              elif st == "fixed":
-                  fixed_clusters += int(r["cnt"] or 0)
-
-          for r in conn.execute(
-              "SELECT id, signature, count, smallest_len, status "
-              "FROM clusters "
-              "ORDER BY (status = 'open') DESC, count DESC, id ASC "
-              "LIMIT 10"
-          ):
-              clusters.append({
-                  "id": int(r["id"]),
-                  "signature": r["signature"] or "",
-                  "count": int(r["count"] or 0),
-                  "smallest_len": int(r["smallest_len"]) if r["smallest_len"] is not None else None,
-                  "status": r["status"] or "open",
-              })
-
-      conn.close()
-      print(json.dumps({
-          "workers": workers,
-          "entry_aggs": entry_aggs,
-          "unique_blobs": unique_blobs,
-          "open_clusters": open_clusters,
-          "fixed_clusters": fixed_clusters,
-          "clusters": clusters,
-      }))
-    PY
 
     module_function
 
@@ -198,10 +112,78 @@ module RubyFuzzer
     end
 
     def query_db(db_path)
-      out, err, st = Open3.capture3("python3", "-c", SQLITE_QUERY_PY, db_path)
-      raise "sqlite query failed: #{err.strip}" unless st.success?
+      db = SQLite3::Database.new(db_path, readonly: true, results_as_hash: true)
+      db.busy_timeout = 2000
+      tables = db.execute("SELECT name FROM sqlite_master WHERE type='table'").map { |r| r["name"] }
 
-      JSON.parse(out)
+      workers = []
+      if tables.include?("worker_stats")
+        db.execute("SELECT * FROM worker_stats ORDER BY worker ASC").each do |r|
+          workers << {
+            "worker" => r["worker"],
+            "start_time" => r["start_time"].to_i,
+            "map_size" => r["map_size"].to_i,
+            "execs" => r["execs"].to_i,
+            "execs_per_sec" => r["execs_per_sec"].to_f,
+            "corpus_count" => r["corpus_count"].to_i,
+            "edges" => r["edges"].to_i,
+            "crashes" => r["crashes"].to_i,
+            "timeouts" => r["timeouts"].to_i,
+            "stability" => r["stability"].nil? ? nil : r["stability"].to_f,
+            "rss_kb" => r["rss_kb"].to_i,
+            "updated_at" => r["updated_at"].to_i
+          }
+        end
+      end
+
+      entry_aggs = {}
+      if tables.include?("entries")
+        db.execute(
+          "SELECT worker, SUM(CASE WHEN unstable_edges > 0 THEN 1 ELSE 0 END) AS unstable_cnt, " \
+          "SUM(quarantined) AS quarantined_cnt FROM entries GROUP BY worker"
+        ).each do |r|
+          entry_aggs[r["worker"]] = {
+            "unstable_cnt" => r["unstable_cnt"].to_i,
+            "quarantined_cnt" => r["quarantined_cnt"].to_i
+          }
+        end
+      end
+
+      unique_blobs = tables.include?("blobs") ? db.get_first_value("SELECT COUNT(*) FROM blobs").to_i : 0
+
+      open_clusters = 0
+      fixed_clusters = 0
+      clusters = []
+      if tables.include?("clusters")
+        db.execute("SELECT status, COUNT(*) AS cnt FROM clusters GROUP BY status").each do |r|
+          st = (r["status"] || "open").downcase
+          open_clusters += r["cnt"].to_i if st == "open"
+          fixed_clusters += r["cnt"].to_i if st == "fixed"
+        end
+        db.execute(
+          "SELECT id, signature, count, smallest_len, status FROM clusters " \
+          "ORDER BY (status = 'open') DESC, count DESC, id ASC LIMIT 10"
+        ).each do |r|
+          clusters << {
+            "id" => r["id"].to_i,
+            "signature" => r["signature"] || "",
+            "count" => r["count"].to_i,
+            "smallest_len" => r["smallest_len"].nil? ? nil : r["smallest_len"].to_i,
+            "status" => r["status"] || "open"
+          }
+        end
+      end
+
+      {
+        "workers" => workers,
+        "entry_aggs" => entry_aggs,
+        "unique_blobs" => unique_blobs,
+        "open_clusters" => open_clusters,
+        "fixed_clusters" => fixed_clusters,
+        "clusters" => clusters
+      }
+    ensure
+      db&.close
     end
 
     def worker_schedule(name, topo)

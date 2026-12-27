@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require "minitest/autorun"
+require "sqlite3"
 require "tmpdir"
 require_relative "../bin/monitor"
 
@@ -8,11 +9,10 @@ class FuzzMonitorTest < Minitest::Test
   def create_fake_afl_dir(root)
     afl_dir = File.join(root, "afl")
     FileUtils.mkdir_p(afl_dir)
-    db = File.join(root, "corpus.db")
-    py = <<~PY
-      import sqlite3, sys
-      conn = sqlite3.connect(sys.argv[1])
-      conn.executescript("""
+    db_path = File.join(root, "corpus.db")
+    db = SQLite3::Database.new(db_path)
+    begin
+      db.execute_batch(<<~SQL)
         CREATE TABLE blobs (sha256 BLOB PRIMARY KEY, len INT, data BLOB);
         CREATE TABLE entries (id INTEGER PRIMARY KEY, sha256 BLOB, worker TEXT, arm INT, is_crash INT DEFAULT 0);
         CREATE TABLE worker_stats (
@@ -24,16 +24,16 @@ class FuzzMonitorTest < Minitest::Test
           ts INT, worker TEXT, execs INT, execs_per_sec REAL,
           corpus_count INT, edges INT, crashes INT, timeouts INT
         );
-      """)
-      conn.execute(
+      SQL
+      db.execute(
         "INSERT INTO worker_stats VALUES ('w-main', 1700000000, 10000, 25000, 250.0, 100, 1250, 2, 1, 92.0, 1700000100)"
       )
-      conn.execute("INSERT INTO stats_history VALUES (1700000010, 'w-main', 2000, 200.0, 50, 800, 0, 0)")
-      conn.execute("INSERT INTO stats_history VALUES (1700000060, 'w-main', 14000, 240.0, 80, 1050, 1, 0)")
-      conn.execute("INSERT INTO stats_history VALUES (1700000100, 'w-main', 25000, 250.0, 100, 1250, 2, 1)")
-      conn.commit()
-    PY
-    assert system("python3", "-c", py, db)
+      db.execute("INSERT INTO stats_history VALUES (1700000010, 'w-main', 2000, 200.0, 50, 800, 0, 0)")
+      db.execute("INSERT INTO stats_history VALUES (1700000060, 'w-main', 14000, 240.0, 80, 1050, 1, 0)")
+      db.execute("INSERT INTO stats_history VALUES (1700000100, 'w-main', 25000, 250.0, 100, 1250, 2, 1)")
+    ensure
+      db.close
+    end
     afl_dir
   end
 

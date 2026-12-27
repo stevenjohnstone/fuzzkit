@@ -87,9 +87,17 @@ module RubyFuzzer
       plan
     end
 
+    def attach_tui_cmd(ctx)
+      guest_fuzz_dir = guest_path_for(ctx[:ws][:fuzz_dir], ctx, ws_key: "dir")
+      title = ctx.dig(:plan, "name").to_s
+      cmd = ["/usr/local/bin/fuzzkit-libafl", "tui", guest_fuzz_dir]
+      cmd.push("--title", title) unless title.empty?
+      cmd
+    end
+
     def attach_command_string(ctx)
-      guest_afl = guest_path_for(ctx[:ws][:afl_dir], ctx, ws_key: "dir")
-      "#{ContainerRuntime.binary} exec -it #{Shellwords.escape(ctx[:container_name])} ruby /ruby-fuzzer/runtime/status.rb #{Shellwords.escape(guest_afl)}"
+      cmd_str = attach_tui_cmd(ctx).map { |t| Shellwords.escape(t) }.join(" ")
+      "#{ContainerRuntime.binary} exec -it #{Shellwords.escape(ctx[:container_name])} #{cmd_str}"
     end
 
     def status_command_string(ctx)
@@ -206,8 +214,7 @@ module RubyFuzzer
         ready = ensure_tmux_session!(ctx, abort_if: -> { interrupted })
         if ready && !interrupted
           puts "ready."
-          guest_afl = guest_path_for(ctx[:ws][:afl_dir], ctx, ws_key: "dir")
-          system(*ContainerRuntime.exec_cmd(cname, ["ruby", "/ruby-fuzzer/runtime/status.rb", guest_afl], interactive: true, tty: true))
+          system(*ContainerRuntime.exec_cmd(cname, attach_tui_cmd(ctx), interactive: true, tty: true))
         end
       ensure
         Signal.trap("INT", prev_int || "DEFAULT")

@@ -27,4 +27,5 @@ Gem::Specification.new do |spec|
   spec.require_paths = ["lib"]
   spec.extensions = ["ext/fuzzkit/extconf.rb"]
   spec.add_dependency "prism"
+  spec.add_dependency "sqlite3", ">= 1.7"
 end

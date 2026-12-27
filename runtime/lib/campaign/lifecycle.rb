@@ -258,7 +258,6 @@ module RubyFuzzer
 
     def attach_dashboard!(ctx, duration_seconds: nil)
       cname = ctx[:container_name]
-      guest_afl = guest_path_for(ctx[:ws][:afl_dir], ctx, ws_key: "dir")
       timed = !duration_seconds.nil? && duration_seconds > 0
       deadline = timed ? (Time.now + duration_seconds) : nil
 
@@ -288,7 +287,7 @@ module RubyFuzzer
 
       begin
         unless interrupted
-          system(*ContainerRuntime.exec_cmd(cname, ["ruby", "./runtime/status.rb", guest_afl], interactive: true, tty: true))
+          system(*ContainerRuntime.exec_cmd(cname, attach_tui_cmd(ctx), interactive: true, tty: true))
         end
       ensure
         Signal.trap("INT", prev_int || "DEFAULT")

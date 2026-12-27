@@ -28,8 +28,8 @@ jobs:
         with:
           ruby-version: "3.3"
 
-      - name: Install RuboCop
-        run: gem install --no-document rubocop
+      - name: Install RuboCop & sqlite3
+        run: gem install --no-document rubocop sqlite3
 
       - name: Run repository linters, coding standards, topology & require checks
         run: ruby bin/lint.rb --require-shellcheck --require-rubocop
@@ -49,6 +49,9 @@ jobs:
       - uses: ruby/setup-ruby@d04e0ade5751d863a3a446549819cebffb0a6973 # v1.349.0
         with:
           ruby-version: ${{ matrix.ruby }}
+
+      - name: Install sqlite3 gem
+        run: gem install --no-document sqlite3
 
       - name: Run host-native Minitest suite
         run: |

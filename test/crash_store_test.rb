@@ -4,7 +4,7 @@ require "digest"
 require "fileutils"
 require "json"
 require "minitest/autorun"
-require "open3"
+require "sqlite3"
 require "tmpdir"
 
 require_relative "../triage/lib/crash_store"
@@ -86,60 +86,41 @@ class CrashStoreTest < Minitest::Test
   SQL
 
   def create_db(path)
-    py = <<~PY
-      import sqlite3, sys
-      conn = sqlite3.connect(sys.argv[1])
-      conn.executescript(sys.stdin.read())
-      conn.commit()
-      conn.close()
-    PY
-    _out, err, status = Open3.capture3("python3", "-c", py, path, stdin_data: PHASE7_SCHEMA_SQL)
-    assert status.success?, "Failed to initialize test DB: #{err}"
+    db = SQLite3::Database.new(path)
+    db.execute_batch(PHASE7_SCHEMA_SQL)
+  ensure
+    db&.close
   end
 
   def seed_crash(db_path, data:, worker: "w0", fuzzer: "fuzz.test", sync_group: "afl", found_build_id: nil)
-    py = <<~PY
-      import base64, hashlib, json, sqlite3, sys, time
-      db_path = sys.argv[1]
-      p = json.load(sys.stdin)
-      raw = base64.b64decode(p["data_b64"])
-      sha = hashlib.sha256(raw).digest()
-      conn = sqlite3.connect(db_path, timeout=15.0)
-      conn.execute("PRAGMA foreign_keys = ON")
-      with conn:
-          conn.execute("INSERT OR IGNORE INTO blobs (sha256, len, data) VALUES (?, ?, ?)", (sha, len(raw), raw))
-          cur = conn.execute(
-              "INSERT INTO crashes (sha256, worker, fuzzer, sync_group, found_build_id, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-              (sha, p["worker"], p["fuzzer"], p["sync_group"], p["found_build_id"], int(time.time())),
-          )
-          cid = cur.lastrowid
-      conn.close()
-      print(json.dumps({"id": cid, "sha256_hex": sha.hex(), "len": len(raw)}))
-    PY
-    payload = {
-      "data_b64" => [data].pack("m0"),
-      "worker" => worker,
-      "fuzzer" => fuzzer,
-      "sync_group" => sync_group,
-      "found_build_id" => found_build_id
-    }
-    out, err, status = Open3.capture3("python3", "-c", py, db_path, stdin_data: JSON.generate(payload))
-    assert status.success?, "Failed to seed crash: #{err}"
-    JSON.parse(out)
+    raw = data.b
+    sha_bytes = Digest::SHA256.digest(raw)
+    sha_blob = SQLite3::Blob.new(sha_bytes)
+    db = SQLite3::Database.new(db_path)
+    db.busy_timeout = 15_000
+    db.execute("PRAGMA foreign_keys = ON")
+    cid = nil
+    db.transaction do
+      db.execute(
+        "INSERT OR IGNORE INTO blobs (sha256, len, data) VALUES (?, ?, ?)",
+        [sha_blob, raw.bytesize, SQLite3::Blob.new(raw)]
+      )
+      db.execute(
+        "INSERT INTO crashes (sha256, worker, fuzzer, sync_group, found_build_id, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+        [sha_blob, worker, fuzzer, sync_group, found_build_id, Time.now.to_i]
+      )
+      cid = db.last_insert_row_id
+    end
+    { "id" => cid, "sha256_hex" => sha_bytes.unpack1("H*"), "len" => raw.bytesize }
+  ensure
+    db&.close
   end
 
   def fetch_entries(db_path)
-    py = <<~PY
-      import json, sqlite3, sys
-      conn = sqlite3.connect(sys.argv[1])
-      conn.row_factory = sqlite3.Row
-      rows = [dict(r) for r in conn.execute("SELECT id, lower(hex(sha256)) AS sha256_hex, worker, fuzzer, build_id, sync_group FROM entries ORDER BY id ASC")]
-      conn.close()
-      print(json.dumps(rows))
-    PY
-    out, err, status = Open3.capture3("python3", "-c", py, db_path)
-    assert status.success?, "Failed to fetch entries: #{err}"
-    JSON.parse(out)
+    db = SQLite3::Database.new(db_path, readonly: true, results_as_hash: true)
+    db.execute("SELECT id, lower(hex(sha256)) AS sha256_hex, worker, fuzzer, build_id, sync_group FROM entries ORDER BY id ASC")
+  ensure
+    db&.close
   end
 
   def test_register_build_idempotency_and_versions_json

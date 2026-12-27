@@ -18,6 +18,7 @@ require "fileutils"
 require "json"
 require "open3"
 require "optparse"
+require "sqlite3"
 require "tmpdir"
 
 module StabilityCheck
@@ -189,148 +190,89 @@ module StabilityCheck
     File.file?(path) ? path : nil
   end
 
-  SQLITE_LIST_PY = <<~PY
-    import json, sqlite3, sys
-    db_path = sys.argv[1]
-    worker_id = sys.argv[2]
-    sync_group = sys.argv[3]
-    explicit_group = sys.argv[4] == "1"
+  def open_sqlite_ro(db_path)
+    db = SQLite3::Database.new(db_path, readonly: true, results_as_hash: true)
+    db.busy_timeout = 15_000
+    yield db
+  ensure
+    db&.close
+  end
 
-    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
-    conn.row_factory = sqlite3.Row
+  def query_sqlite_stability(db_path, opts_hash)
+    worker_id = opts_hash["worker_id"].to_s
+    sync_group = opts_hash["sync_group"].to_s
+    explicit_group = !!opts_hash["explicit_group"]
+    orig_only = !!opts_hash["orig_only"]
+    mutated_only = !!opts_hash["mutated_only"]
+    time_ranges = opts_hash["time_ranges"] || []
+    sample = opts_hash["sample"].to_i
+    min_diff = [opts_hash["min_diff"].to_i, 1].max
 
-    def query_where(clause, params):
-        where_sql = f"WHERE {clause}" if clause else ""
-        sql = f"""
-            SELECT MIN(e.id) AS id,
-                   lower(hex(b.sha256)) AS sha256_hex,
-                   MIN(e.worker) AS worker,
-                   MIN(e.sync_group) AS sync_group,
-                   MIN(e.parent_id) AS parent_id,
-                   MIN(e.created_at) AS created_at,
-                   b.len AS len
-            FROM blobs b
-            JOIN entries e ON e.sha256 = b.sha256
-            {where_sql}
-            GROUP BY b.sha256
-            ORDER BY MIN(e.id) ASC
-        """
-        return [dict(r) for r in conn.execute(sql, params)]
+    open_sqlite_ro(db_path) do |db|
+      count_scope = lambda do |clause, params|
+        where_sql = clause.empty? ? "" : "WHERE #{clause}"
+        db.get_first_value("SELECT COUNT(*) FROM entries e #{where_sql}", params).to_i
+      end
 
-    rows = []
-    if explicit_group and sync_group:
-        rows = query_where("e.sync_group = ?", (sync_group,))
-    else:
-        if worker_id:
-            rows = query_where("e.worker = ?", (worker_id,))
-        if not rows and sync_group:
-            rows = query_where("e.sync_group = ?", (sync_group,))
-        if not rows:
-            rows = query_where("", ())
+      clauses = []
+      all_params = []
+      if explicit_group && !sync_group.empty?
+        clauses << "e.sync_group = ?"
+        all_params << sync_group
+      elsif !worker_id.empty? && count_scope.call("e.worker = ?", [worker_id]) > 0
+        clauses << "e.worker = ?"
+        all_params << worker_id
+      elsif !sync_group.empty? && count_scope.call("e.sync_group = ?", [sync_group]) > 0
+        clauses << "e.sync_group = ?"
+        all_params << sync_group
+      end
 
-    conn.close()
-    print(json.dumps(rows))
-  PY
+      if orig_only
+        clauses << "e.parent_id IS NULL"
+      elsif mutated_only
+        clauses << "e.parent_id IS NOT NULL"
+      end
 
-  SQLITE_MATERIALIZE_PY = <<~PY
-    import json, os, sqlite3, sys
-    db_path, out_dir = sys.argv[1], sys.argv[2]
-    plan = json.load(sys.stdin)
-    os.makedirs(out_dir, exist_ok=True)
-    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
-    written = []
-    for item in plan:
-        sha = bytes.fromhex(item["sha256_hex"])
-        row = conn.execute("SELECT data FROM blobs WHERE sha256 = ?", (sha,)).fetchone()
-        if row is None:
-            continue
-        dest = os.path.join(out_dir, item["filename"])
-        with open(dest, "wb") as f:
-            f.write(row[0])
-        written.append(dest)
-    conn.close()
-    print(json.dumps(written))
-  PY
-
-  SQLITE_STABILITY_PY = <<~PY
-    import base64, json, sqlite3, sys
-
-    db_path = sys.argv[1]
-    opts = json.load(sys.stdin)
-    worker_id = opts.get("worker_id") or ""
-    sync_group = opts.get("sync_group") or ""
-    explicit_group = bool(opts.get("explicit_group"))
-    orig_only = bool(opts.get("orig_only"))
-    mutated_only = bool(opts.get("mutated_only"))
-    time_ranges = opts.get("time_ranges") or []
-    sample = int(opts.get("sample") or 0)
-    min_diff = max(1, int(opts.get("min_diff") or 1))
-
-    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
-    conn.row_factory = sqlite3.Row
-
-    def count_scope(clause, params):
-        where_sql = f"WHERE {clause}" if clause else ""
-        sql = f"SELECT COUNT(*) FROM entries e {where_sql}"
-        return conn.execute(sql, params).fetchone()[0]
-
-    clauses = []
-    all_params = []
-    if explicit_group and sync_group:
-        clauses.append("e.sync_group = ?")
-        all_params.append(sync_group)
-    else:
-        if worker_id and count_scope("e.worker = ?", (worker_id,)) > 0:
-            clauses.append("e.worker = ?")
-            all_params.append(worker_id)
-        elif sync_group and count_scope("e.sync_group = ?", (sync_group,)) > 0:
-            clauses.append("e.sync_group = ?")
-            all_params.append(sync_group)
-
-    if orig_only:
-        clauses.append("e.parent_id IS NULL")
-    elif mutated_only:
-        clauses.append("e.parent_id IS NOT NULL")
-
-    if time_ranges:
+      unless time_ranges.empty?
         range_parts = []
-        for start_ts, end_ts in time_ranges:
-            range_parts.append("(e.created_at BETWEEN ? AND ?)")
-            all_params.extend([int(start_ts), int(end_ts)])
-        clauses.append("(" + " OR ".join(range_parts) + ")")
+        time_ranges.each do |start_ts, end_ts|
+          range_parts << "(e.created_at BETWEEN ? AND ?)"
+          all_params.push(start_ts.to_i, end_ts.to_i)
+        end
+        clauses << "(#{range_parts.join(' OR ')})"
+      end
 
-    where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+      where_sql = clauses.empty? ? "" : "WHERE #{clauses.join(' AND ')}"
 
-    stats_sql = f"""
+      stats_sql = <<~SQL
         SELECT COUNT(*) AS total_entries,
                SUM(CASE WHEN (e.trace_hash IS NOT NULL OR e.unstable_edges > 0) THEN 1 ELSE 0 END) AS calibrated_entries,
                SUM(CASE WHEN e.quarantined = 1 THEN 1 ELSE 0 END) AS quarantined_entries,
                SUM(CASE WHEN e.unstable_edges >= ? THEN 1 ELSE 0 END) AS total_noisy_entries
         FROM entries e
-        {where_sql}
-    """
-    stats = conn.execute(stats_sql, [min_diff] + all_params).fetchone()
-    total_entries = int(stats["total_entries"] or 0)
-    calibrated_entries = int(stats["calibrated_entries"] or 0)
-    quarantined_entries = int(stats["quarantined_entries"] or 0)
-    total_noisy_entries = int(stats["total_noisy_entries"] or 0)
+        #{where_sql}
+      SQL
+      stats = db.get_first_row(stats_sql, [min_diff] + all_params)
+      total_entries = stats["total_entries"].to_i
+      calibrated_entries = stats["calibrated_entries"].to_i
+      quarantined_entries = stats["quarantined_entries"].to_i
+      total_noisy_entries = stats["total_noisy_entries"].to_i
 
-    if calibrated_entries == 0:
-        conn.close()
-        print(json.dumps({
-            "total_entries": total_entries,
-            "calibrated_entries": 0,
-            "quarantined_entries": quarantined_entries,
-            "total_noisy_entries": 0,
-            "noisy_rows": [],
-        }))
-        sys.exit(0)
+      if calibrated_entries == 0
+        return {
+          "total_entries" => total_entries,
+          "calibrated_entries" => 0,
+          "quarantined_entries" => quarantined_entries,
+          "total_noisy_entries" => 0,
+          "noisy_rows" => []
+        }
+      end
 
-    limit_sql = "LIMIT ?" if sample > 0 else ""
-    noisy_where = "WHERE " + " AND ".join(clauses + ["e.unstable_edges >= ?"])
-    noisy_params = all_params + [min_diff] + ([sample] if sample > 0 else [])
+      limit_sql = sample > 0 ? "LIMIT ?" : ""
+      noisy_where = "WHERE #{(clauses + ['e.unstable_edges >= ?']).join(' AND ')}"
+      noisy_params = all_params + [min_diff] + (sample > 0 ? [sample] : [])
 
-    noisy_sql = f"""
+      noisy_sql = <<~SQL
         SELECT e.id AS id,
                lower(hex(b.sha256)) AS sha256_hex,
                e.worker AS worker,
@@ -346,51 +288,40 @@ module StabilityCheck
                e.quarantined AS quarantined
         FROM entries e
         JOIN blobs b ON b.sha256 = e.sha256
-        {noisy_where}
+        #{noisy_where}
         ORDER BY e.unstable_edges DESC, e.id ASC
-        {limit_sql}
-    """
+        #{limit_sql}
+      SQL
 
-    noisy_rows = []
-    for r in conn.execute(noisy_sql, noisy_params):
-        prefix = r["data_prefix"] or b""
-        if isinstance(prefix, str):
-            prefix = prefix.encode("utf-8", errors="replace")
-        noisy_rows.append({
-            "id": r["id"],
-            "sha256_hex": r["sha256_hex"],
-            "worker": r["worker"],
-            "sync_group": r["sync_group"],
-            "parent_id": r["parent_id"],
-            "created_at": r["created_at"],
-            "len": r["len"],
-            "data_prefix_b64": base64.b64encode(prefix).decode("ascii"),
-            "bitmap_cnt": r["bitmap_cnt"],
-            "trace_hash": r["trace_hash"],
-            "unstable_edges": r["unstable_edges"],
-            "unstable_edge_ids": r["unstable_edge_ids"],
-            "quarantined": r["quarantined"],
-        })
+      noisy_rows = db.execute(noisy_sql, noisy_params).map do |r|
+        prefix = (r["data_prefix"] || "".b).b
+        {
+          "id" => r["id"],
+          "sha256_hex" => r["sha256_hex"],
+          "worker" => r["worker"],
+          "sync_group" => r["sync_group"],
+          "parent_id" => r["parent_id"],
+          "created_at" => r["created_at"],
+          "len" => r["len"],
+          "data_prefix_b64" => [prefix].pack("m0"),
+          "bitmap_cnt" => r["bitmap_cnt"],
+          "trace_hash" => r["trace_hash"],
+          "unstable_edges" => r["unstable_edges"],
+          "unstable_edge_ids" => r["unstable_edge_ids"],
+          "quarantined" => r["quarantined"]
+        }
+      end
 
-    conn.close()
-    print(json.dumps({
-        "total_entries": total_entries,
-        "calibrated_entries": calibrated_entries,
-        "quarantined_entries": quarantined_entries,
-        "total_noisy_entries": total_noisy_entries,
-        "noisy_rows": noisy_rows,
-    }))
-  PY
-
-  def query_sqlite_stability(db_path, opts_hash)
-    out, err, status = Open3.capture3(
-      "python3", "-c", SQLITE_STABILITY_PY,
-      db_path,
-      stdin_data: JSON.generate(opts_hash)
-    )
-    raise "Failed to query SQLite stability #{db_path}: #{err.strip}" unless status.success?
-
-    JSON.parse(out)
+      {
+        "total_entries" => total_entries,
+        "calibrated_entries" => calibrated_entries,
+        "quarantined_entries" => quarantined_entries,
+        "total_noisy_entries" => total_noisy_entries,
+        "noisy_rows" => noisy_rows
+      }
+    end
+  rescue SQLite3::Exception => e
+    raise "Failed to query SQLite stability #{db_path}: #{e.message}"
   end
 
   def parse_unstable_edge_ids(raw)
@@ -507,33 +438,64 @@ module StabilityCheck
   end
 
   def query_sqlite_entries(db_path, worker_id:, sync_group: nil, explicit_group: false)
-    out, err, status = Open3.capture3(
-      "python3", "-c", SQLITE_LIST_PY,
-      db_path, worker_id.to_s, sync_group.to_s, explicit_group ? "1" : "0"
-    )
-    raise "Failed to query SQLite corpus #{db_path}: #{err.strip}" unless status.success?
+    wid = worker_id.to_s
+    sg = sync_group.to_s
 
-    JSON.parse(out)
+    open_sqlite_ro(db_path) do |db|
+      query_where = lambda do |clause, params|
+        where_sql = clause.empty? ? "" : "WHERE #{clause}"
+        sql = <<~SQL
+          SELECT MIN(e.id) AS id,
+                 lower(hex(b.sha256)) AS sha256_hex,
+                 MIN(e.worker) AS worker,
+                 MIN(e.sync_group) AS sync_group,
+                 MIN(e.parent_id) AS parent_id,
+                 MIN(e.created_at) AS created_at,
+                 b.len AS len
+          FROM blobs b
+          JOIN entries e ON e.sha256 = b.sha256
+          #{where_sql}
+          GROUP BY b.sha256
+          ORDER BY MIN(e.id) ASC
+        SQL
+        db.execute(sql, params)
+      end
+
+      if explicit_group && !sg.empty?
+        query_where.call("e.sync_group = ?", [sg])
+      else
+        rows = wid.empty? ? [] : query_where.call("e.worker = ?", [wid])
+        rows = query_where.call("e.sync_group = ?", [sg]) if rows.empty? && !sg.empty?
+        rows = query_where.call("", []) if rows.empty?
+        rows
+      end
+    end
+  rescue SQLite3::Exception => e
+    raise "Failed to query SQLite corpus #{db_path}: #{e.message}"
   end
 
   def materialize_sqlite_entries(db_path, rows, out_dir)
     return [] if rows.empty?
 
-    plan = rows.map do |r|
-      safe_worker = r["worker"].to_s.gsub(/[^A-Za-z0-9_.-]/, "_")
-      {
-        "sha256_hex" => r["sha256_hex"],
-        "filename" => format("id:%06d,w:%s,sha:%s", r["id"].to_i, safe_worker, r["sha256_hex"].to_s[0, 16])
-      }
-    end
-    out, err, status = Open3.capture3(
-      "python3", "-c", SQLITE_MATERIALIZE_PY,
-      db_path, out_dir,
-      stdin_data: JSON.generate(plan)
-    )
-    raise "Failed to materialize SQLite corpus #{db_path}: #{err.strip}" unless status.success?
+    FileUtils.mkdir_p(out_dir)
+    written = []
+    open_sqlite_ro(db_path) do |db|
+      rows.each do |r|
+        sha_hex = r["sha256_hex"].to_s
+        sha_blob = SQLite3::Blob.new([sha_hex].pack("H*"))
+        row = db.get_first_row("SELECT data FROM blobs WHERE sha256 = ?", [sha_blob])
+        next unless row
 
-    JSON.parse(out)
+        safe_worker = r["worker"].to_s.gsub(/[^A-Za-z0-9_.-]/, "_")
+        filename = format("id:%06d,w:%s,sha:%s", r["id"].to_i, safe_worker, sha_hex[0, 16])
+        dest = File.join(out_dir, filename)
+        File.binwrite(dest, row["data"])
+        written << dest
+      end
+    end
+    written
+  rescue SQLite3::Exception => e
+    raise "Failed to materialize SQLite corpus #{db_path}: #{e.message}"
   end
 
   def select_inputs_from_sqlite(db_path, worker, workspace, opts, materialize_dir: nil)

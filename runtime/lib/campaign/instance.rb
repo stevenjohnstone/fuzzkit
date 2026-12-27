@@ -124,8 +124,7 @@ module RubyFuzzer
         cname = ctx[:container_name]
         raise CampaignError, "Container '#{cname}' is not running" unless Campaign.container_running?(cname)
 
-        guest_afl = Campaign.guest_path_for(ctx[:ws][:afl_dir], ctx, ws_key: "dir")
-        exec(*Campaign::ContainerRuntime.exec_cmd(cname, ["ruby", "/ruby-fuzzer/runtime/status.rb", guest_afl], interactive: true, tty: true))
+        exec(*Campaign::ContainerRuntime.exec_cmd(cname, Campaign.attach_tui_cmd(ctx), interactive: true, tty: true))
       end
 
       def report!(dry_run: false, **opts)

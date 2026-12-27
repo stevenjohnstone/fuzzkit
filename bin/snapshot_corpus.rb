@@ -16,6 +16,7 @@ require "fileutils"
 require "json"
 require "optparse"
 require "rubygems/package"
+require "sqlite3"
 require "stringio"
 require "time"
 require "zlib"
@@ -168,7 +169,6 @@ module FuzzSnapshotCorpus
   end
 
   def collect_from_sqlite(db_path, max_bytes: nil, strip_header: :auto, topo: nil, sync_group: nil)
-    require "tmpdir"
     wmap = worker_map(topo)
     allowed_workers = if sync_group && !wmap.empty?
                         wmap.select { |_, ws| (ws["sync_group"] || "afl").to_s == sync_group }.keys
@@ -182,70 +182,57 @@ module FuzzSnapshotCorpus
     stripped_count = 0
     workers_seen = {}
 
-    Dir.mktmpdir("fuzzkit-sqlite-snap") do |tmp|
-      py = <<~PY
-        import json, os, sqlite3, sys
-        db_path, out_dir = sys.argv[1], sys.argv[2]
-        allowed = [w for w in sys.argv[3:] if w]
-        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
-        if allowed:
-            ph = ",".join("?" * len(allowed))
-            rows = conn.execute(f"""
-                SELECT MIN(e.worker), b.sha256, b.data
-                FROM blobs b
-                JOIN entries e ON e.sha256 = b.sha256
-                WHERE e.quarantined = 0 AND e.worker IN ({ph})
-                GROUP BY b.sha256
-                ORDER BY b.rowid ASC
-            """, allowed).fetchall()
-        else:
-            rows = conn.execute("""
-                SELECT MIN(e.worker), b.sha256, b.data
-                FROM blobs b
-                JOIN entries e ON e.sha256 = b.sha256
-                WHERE e.quarantined = 0
-                GROUP BY b.sha256
-                ORDER BY b.rowid ASC
-            """).fetchall()
-        meta = []
-        for idx, (worker, sha, data) in enumerate(rows):
-            fname = f"{idx:06d}"
-            with open(os.path.join(out_dir, fname), "wb") as f:
-                f.write(data)
-            meta.append({"file": fname, "worker": worker})
-        with open(os.path.join(out_dir, "_index.json"), "w") as f:
-            json.dump(meta, f)
-        conn.close()
-      PY
-      raise "Failed to read SQLite corpus #{db_path}" unless system("python3", "-c", py, db_path, tmp, *allowed_workers)
+    db = SQLite3::Database.new(db_path, readonly: true, results_as_hash: true)
+    db.busy_timeout = 15_000
+    rows = if allowed_workers.any?
+             ph = Array.new(allowed_workers.size, "?").join(",")
+             db.execute(
+               <<~SQL,
+                 SELECT MIN(e.worker) AS worker, b.sha256 AS sha256, b.data AS data
+                 FROM blobs b
+                 JOIN entries e ON e.sha256 = b.sha256
+                 WHERE e.quarantined = 0 AND e.worker IN (#{ph})
+                 GROUP BY b.sha256
+                 ORDER BY b.rowid ASC
+               SQL
+               allowed_workers
+             )
+           else
+             db.execute(<<~SQL)
+               SELECT MIN(e.worker) AS worker, b.sha256 AS sha256, b.data AS data
+               FROM blobs b
+               JOIN entries e ON e.sha256 = b.sha256
+               WHERE e.quarantined = 0
+               GROUP BY b.sha256
+               ORDER BY b.rowid ASC
+             SQL
+           end
 
-      entries = JSON.parse(File.read(File.join(tmp, "_index.json")))
-      entries.each do |ent|
-        worker = ent["worker"].to_s
-        workers_seen[worker] = true
-        hdr = case strip_header
-              when :auto then header_bytes_for(topo, worker)
-              when Integer then strip_header
-              else 0
-              end
-        total_files += 1
-        data = File.binread(File.join(tmp, ent["file"]))
-        if hdr > 0
-          next if data.bytesize <= hdr
+    rows.each do |r|
+      worker = r["worker"].to_s
+      workers_seen[worker] = true
+      hdr = case strip_header
+            when :auto then header_bytes_for(topo, worker)
+            when Integer then strip_header
+            else 0
+            end
+      total_files += 1
+      data = (r["data"] || "".b).b
+      if hdr > 0
+        next if data.bytesize <= hdr
 
-          data = data.byteslice(hdr..)
-          stripped_count += 1
-        end
-        size = data.bytesize
-        if max_bytes && size > max_bytes
-          skipped_size += 1
-          next
-        end
-        sha = Digest::SHA256.hexdigest(data)
-        next if by_hash.key?(sha)
-
-        by_hash[sha] = { sha256: sha, size: size, data: data }
+        data = data.byteslice(hdr..)
+        stripped_count += 1
       end
+      size = data.bytesize
+      if max_bytes && size > max_bytes
+        skipped_size += 1
+        next
+      end
+      sha = Digest::SHA256.hexdigest(data)
+      next if by_hash.key?(sha)
+
+      by_hash[sha] = { sha256: sha, size: size, data: data }
     end
 
     {
@@ -256,6 +243,10 @@ module FuzzSnapshotCorpus
       worker_count: workers_seen.size,
       sync_groups: sync_group ? [sync_group] : ["libafl"]
     }
+  rescue SQLite3::Exception => e
+    raise "Failed to read SQLite corpus #{db_path}: #{e.message}"
+  ensure
+    db&.close
   end
 
   def assign_seed_names(seeds)

@@ -18,6 +18,7 @@ require "json"
 require "open3"
 require "optparse"
 require "shellwords"
+require "sqlite3"
 require "tmpdir"
 
 module QueueHealth
@@ -130,67 +131,13 @@ module QueueHealth
       @opts = opts
     end
 
-    SQLITE_WORKERS_PY = <<~PY
-      import json, sqlite3, sys
-      conn = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True)
-      workers = [
-          r[0]
-          for r in conn.execute(
-              "SELECT DISTINCT worker FROM entries ORDER BY worker ASC"
-          )
-      ]
-      conn.close()
-      print(json.dumps(workers))
-    PY
-
-    SQLITE_ENTRIES_PY = <<~PY
-      import json, sqlite3, sys
-      db_path, worker_id = sys.argv[1], sys.argv[2]
-      conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
-      conn.row_factory = sqlite3.Row
-      rows = [
-          dict(r)
-          for r in conn.execute(
-              """
-              SELECT MIN(e.id) AS id,
-                     lower(hex(b.sha256)) AS sha256_hex,
-                     MIN(e.worker) AS worker,
-                     MIN(e.sync_group) AS sync_group,
-                     MIN(e.parent_id) AS parent_id,
-                     MIN(e.created_at) AS created_at,
-                     b.len AS len
-              FROM blobs b
-              JOIN entries e ON e.sha256 = b.sha256
-              WHERE e.worker = ?
-              GROUP BY b.sha256
-              ORDER BY MIN(e.id) ASC
-              """,
-              (worker_id,),
-          )
-      ]
-      conn.close()
-      print(json.dumps(rows))
-    PY
-
-    SQLITE_MATERIALIZE_PY = <<~PY
-      import json, os, sqlite3, sys
-      db_path, out_dir = sys.argv[1], sys.argv[2]
-      plan = json.load(sys.stdin)
-      os.makedirs(out_dir, exist_ok=True)
-      conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
-      written = []
-      for item in plan:
-          sha = bytes.fromhex(item["sha256_hex"])
-          row = conn.execute("SELECT data FROM blobs WHERE sha256 = ?", (sha,)).fetchone()
-          if row is None:
-              continue
-          dest = os.path.join(out_dir, item["filename"])
-          with open(dest, "wb") as f:
-              f.write(row[0])
-          written.append(dest)
-      conn.close()
-      print(json.dumps(written))
-    PY
+    def open_sqlite_ro(db_path)
+      db = SQLite3::Database.new(db_path, readonly: true, results_as_hash: true)
+      db.busy_timeout = 15_000
+      yield db
+    ensure
+      db&.close
+    end
 
     def corpus_db_path
       return @workspace if File.file?(@workspace) && @workspace.end_with?(".db")
@@ -250,10 +197,15 @@ module QueueHealth
       end
 
       if queues.empty? && (db_path = corpus_db_path)
-        out, err, status = Open3.capture3("python3", "-c", SQLITE_WORKERS_PY, db_path)
-        raise "Failed to read workers from #{db_path}: #{err.strip}" unless status.success?
+        workers = begin
+          open_sqlite_ro(db_path) do |db|
+            db.execute("SELECT DISTINCT worker FROM entries ORDER BY worker ASC").map { |r| r["worker"] }
+          end
+        rescue SQLite3::Exception => e
+          raise "Failed to read workers from #{db_path}: #{e.message}"
+        end
 
-        JSON.parse(out).each do |wid|
+        workers.each do |wid|
           next if @opts[:workers] && !@opts[:workers].include?(wid)
 
           queues << {
@@ -270,10 +222,30 @@ module QueueHealth
     end
 
     def select_sqlite_entries(db_path, worker_id)
-      out, err, status = Open3.capture3("python3", "-c", SQLITE_ENTRIES_PY, db_path, worker_id.to_s)
-      raise "Failed to read entries for #{worker_id} from #{db_path}: #{err.strip}" unless status.success?
+      entries = begin
+        open_sqlite_ro(db_path) do |db|
+          db.execute(
+            <<~SQL,
+              SELECT MIN(e.id) AS id,
+                     lower(hex(b.sha256)) AS sha256_hex,
+                     MIN(e.worker) AS worker,
+                     MIN(e.sync_group) AS sync_group,
+                     MIN(e.parent_id) AS parent_id,
+                     MIN(e.created_at) AS created_at,
+                     b.len AS len
+              FROM blobs b
+              JOIN entries e ON e.sha256 = b.sha256
+              WHERE e.worker = ?
+              GROUP BY b.sha256
+              ORDER BY MIN(e.id) ASC
+            SQL
+            [worker_id.to_s]
+          )
+        end
+      rescue SQLite3::Exception => e
+        raise "Failed to read entries for #{worker_id} from #{db_path}: #{e.message}"
+      end
 
-      entries = JSON.parse(out)
       if @opts[:mutated_only] || @opts[:own_only]
         entries = entries.reject { |e| e["parent_id"].nil? }
       end
@@ -288,20 +260,23 @@ module QueueHealth
       FileUtils.mkdir_p(out_dir)
       return [] if entries.empty?
 
-      plan = entries.map do |e|
-        {
-          "sha256_hex" => e["sha256_hex"],
-          "filename" => format("id:%06d,sha:%s", e["id"].to_i, e["sha256_hex"].to_s[0, 16])
-        }
-      end
-      out, err, status = Open3.capture3(
-        "python3", "-c", SQLITE_MATERIALIZE_PY,
-        db_path, out_dir,
-        stdin_data: JSON.generate(plan)
-      )
-      raise "Failed to materialize entries from #{db_path}: #{err.strip}" unless status.success?
+      written = []
+      open_sqlite_ro(db_path) do |db|
+        entries.each do |e|
+          sha_hex = e["sha256_hex"].to_s
+          sha_blob = SQLite3::Blob.new([sha_hex].pack("H*"))
+          row = db.get_first_row("SELECT data FROM blobs WHERE sha256 = ?", [sha_blob])
+          next unless row
 
-      JSON.parse(out)
+          filename = format("id:%06d,sha:%s", e["id"].to_i, sha_hex[0, 16])
+          dest = File.join(out_dir, filename)
+          File.binwrite(dest, row["data"])
+          written << dest
+        end
+      end
+      written
+    rescue SQLite3::Exception => e
+      raise "Failed to materialize entries from #{db_path}: #{e.message}"
     end
 
     def make_stage_dir

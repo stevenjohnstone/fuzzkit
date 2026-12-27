@@ -7,6 +7,7 @@ mod stats;
 mod store;
 mod topology;
 mod trim;
+mod tui;
 mod worker;
 
 use clap::{Parser, Subcommand};
@@ -65,6 +66,23 @@ enum Command {
         #[arg(long, default_value_t = false)]
         include_crashes: bool,
     },
+    /// Interactive TUI dashboard reading SQLite corpus.db
+    Tui {
+        /// Workspace directory or corpus.db path (auto-discovers ./corpus.db or ./.fuzzkit/out/corpus.db if omitted)
+        target: Option<PathBuf>,
+        /// Optional explicit path to SQLite WAL corpus database
+        #[arg(long)]
+        db: Option<PathBuf>,
+        /// Optional logs directory (for tailing libafl.log / live_triage.log)
+        #[arg(long)]
+        logs_dir: Option<PathBuf>,
+        /// Optional campaign title shown in header
+        #[arg(long)]
+        title: Option<String>,
+        /// Refresh interval in milliseconds
+        #[arg(long, default_value_t = 500)]
+        refresh_ms: u64,
+    },
 }
 
 fn main() {
@@ -107,6 +125,17 @@ fn main() {
             }
             Err(e) => Err(e),
         },
+        Command::Tui {
+            target,
+            db,
+            logs_dir,
+            title,
+            refresh_ms,
+        } => {
+            let (resolved_db, resolved_logs, resolved_title) =
+                tui::resolve_tui_target(target, db, logs_dir, title);
+            tui::run_tui(resolved_db, resolved_logs, resolved_title, refresh_ms)
+        }
     };
 
     if let Err(e) = res {
@@ -203,6 +232,51 @@ mod tests {
                 assert!(addr.ip().is_loopback());
             }
             _ => panic!("expected Command::Run"),
+        }
+    }
+
+    #[test]
+    fn cli_parses_tui_positional_and_optional_flags() {
+        let bare = Cli::try_parse_from(["fuzzkit-libafl", "tui"]).expect("bare tui should parse");
+        match bare.cmd {
+            Command::Tui {
+                target,
+                db,
+                logs_dir,
+                title,
+                refresh_ms,
+            } => {
+                assert!(target.is_none());
+                assert!(db.is_none());
+                assert!(logs_dir.is_none());
+                assert!(title.is_none());
+                assert_eq!(refresh_ms, 500);
+            }
+            _ => panic!("expected Command::Tui"),
+        }
+
+        let with_target = Cli::try_parse_from([
+            "fuzzkit-libafl",
+            "tui",
+            "/tmp/fuzz-prism",
+            "--title",
+            "nightly",
+            "--refresh-ms",
+            "250",
+        ])
+        .expect("tui with target should parse");
+        match with_target.cmd {
+            Command::Tui {
+                target,
+                title,
+                refresh_ms,
+                ..
+            } => {
+                assert_eq!(target, Some(PathBuf::from("/tmp/fuzz-prism")));
+                assert_eq!(title.as_deref(), Some("nightly"));
+                assert_eq!(refresh_ms, 250);
+            }
+            _ => panic!("expected Command::Tui"),
         }
     }
 }

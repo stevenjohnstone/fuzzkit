@@ -5,6 +5,7 @@ require "json"
 require "open3"
 require "optparse"
 require "rbconfig"
+require "sqlite3"
 require_relative "../fuzzkit"
 
 module FuzzKit
@@ -31,6 +32,7 @@ module FuzzKit
       when "triage" then cmd_triage
       when "tmin"   then cmd_tmin
       when "status" then cmd_status
+      when "tui"    then cmd_tui
       when "cov"    then cmd_cov
       when "-v", "--version"
         puts "fuzzkit #{FuzzKit::VERSION}"
@@ -54,6 +56,7 @@ module FuzzKit
           triage <harness.rb> [crashes_dir]   Deduplicate & cluster crashes (--markdown / --json)
           tmin <harness.rb> <crash_file>      Minimize a crash input with afl-tmin
           status [out_dir]                    Summarize LibAFL corpus.db worker_stats
+          tui [out_dir]                       Open interactive ratatui dashboard for workspace
           cov <harness.rb> [corpus_dir]       Collect Ruby line/branch coverage over corpus
       USAGE
     end
@@ -273,17 +276,15 @@ module FuzzKit
       db_path = File.file?(out_dir) ? out_dir : File.join(out_dir, "corpus.db")
       abort("No corpus.db found at #{db_path}") unless File.file?(db_path)
 
-      py = <<~PY
-        import json, sqlite3, sys
-        con = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True)
-        con.row_factory = sqlite3.Row
-        rows = [dict(r) for r in con.execute("SELECT * FROM worker_stats ORDER BY worker")]
-        print(json.dumps(rows))
-      PY
-      out, err, st = Open3.capture3("python3", "-c", py, db_path)
-      abort("Failed to read #{db_path}: #{err}") unless st.success?
-
-      rows = JSON.parse(out)
+      rows = begin
+        db = SQLite3::Database.new(db_path, readonly: true, results_as_hash: true)
+        db.busy_timeout = 15_000
+        db.execute("SELECT * FROM worker_stats ORDER BY worker")
+      rescue SQLite3::Exception => e
+        abort("Failed to read #{db_path}: #{e.message}")
+      ensure
+        db&.close
+      end
       abort("No worker_stats recorded yet in #{db_path}") if rows.empty?
 
       rows.each do |r|
@@ -303,6 +304,14 @@ module FuzzKit
           puts format("  %-16s %s", k, v)
         end
       end
+    end
+
+    def cmd_tui
+      dir = @argv.shift || ".fuzzkit/out"
+      libafl_bin = locate_libafl_bin
+      abort("fuzzkit-libafl not found (set FUZZKIT_LIBAFL_BIN or run inside ruby-fuzzer container)") unless libafl_bin
+
+      exec(libafl_bin, "tui", File.expand_path(dir), *@argv)
     end
 
     def cmd_cov
@@ -432,7 +441,10 @@ module FuzzKit
       rt = resolve_runtime(opts[:runtime])
       case subcmd
       when "attach"
-        exec(rt, "exec", "-it", cname, "ruby", "/opt/ruby-fuzzer/runtime/status.rb", File.join(guest_ws, "afl"))
+        exec(
+          rt, "exec", "-it", cname,
+          "/usr/local/bin/fuzzkit-libafl", "tui", guest_ws, "--title", slug
+        )
       when "stop"
         exec(rt, "stop", cname)
       when "logs"

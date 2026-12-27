@@ -1,7 +1,6 @@
 # frozen_string_literal: true
 
-require "json"
-require "open3"
+require "sqlite3"
 require_relative "helpers"
 
 module RubyFuzzerReport
@@ -45,164 +44,135 @@ module RubyFuzzerReport
     end
 
     module SqliteProvider
-      SQLITE_QUERY_PY = <<~PY
-        import json, os, sqlite3, sys
-        db_path = sys.argv[1]
-        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
-        conn.row_factory = sqlite3.Row
-
-        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        workers = []
-        if "worker_stats" in tables:
-            cols = {r[1] for r in conn.execute("PRAGMA table_info(worker_stats)")}
-            has_st = "start_time" in cols
-            has_ms = "map_size" in cols
-            has_rss = "rss_kb" in cols
-            for r in conn.execute("SELECT * FROM worker_stats ORDER BY worker ASC"):
-                workers.append({
-                    "worker": r["worker"],
-                    "start_time": int(r["start_time"]) if has_st and r["start_time"] is not None else 0,
-                    "map_size": int(r["map_size"]) if has_ms and r["map_size"] is not None else 0,
-                    "execs": int(r["execs"] or 0),
-                    "execs_per_sec": float(r["execs_per_sec"] or 0.0),
-                    "corpus_count": int(r["corpus_count"] or 0),
-                    "edges": int(r["edges"] or 0),
-                    "crashes": int(r["crashes"] or 0),
-                    "timeouts": int(r["timeouts"] or 0),
-                    "stability": float(r["stability"]) if r["stability"] is not None else None,
-                    "rss_kb": int(r["rss_kb"]) if has_rss and r["rss_kb"] is not None else 0,
-                    "updated_at": int(r["updated_at"] or 0),
-                })
-
-        history = {}
-        if "stats_history" in tables:
-            for r in conn.execute(
-                "SELECT ts, worker, execs, execs_per_sec, corpus_count, edges, crashes, timeouts "
-                "FROM stats_history ORDER BY worker ASC, ts ASC"
-            ):
-                history.setdefault(r["worker"], []).append({
-                    "ts": int(r["ts"] or 0),
-                    "execs": int(r["execs"] or 0),
-                    "execs_per_sec": float(r["execs_per_sec"] or 0.0),
-                    "corpus_count": int(r["corpus_count"] or 0),
-                    "edges": int(r["edges"] or 0),
-                    "crashes": int(r["crashes"] or 0),
-                    "timeouts": int(r["timeouts"] or 0),
-                })
-
-        unique_blobs = 0
-        total_entries = 0
-        arm_counts = {}
-        if "blobs" in tables:
-            unique_blobs = int(conn.execute("SELECT COUNT(*) FROM blobs").fetchone()[0])
-        if "entries" in tables:
-            total_entries = int(conn.execute("SELECT COUNT(*) FROM entries").fetchone()[0])
-            for arm, cnt in conn.execute(
-                "SELECT arm, COUNT(*) FROM entries WHERE arm IS NOT NULL GROUP BY arm ORDER BY arm ASC"
-            ):
-                arm_counts[str(arm)] = int(cnt)
-
-        db_bytes = 0
-        for suffix in ("", "-wal", "-shm"):
-            p = db_path + suffix
-            if os.path.isfile(p):
-                db_bytes += os.path.getsize(p)
-
-        conn.close()
-        print(json.dumps({
-            "workers": workers,
-            "history": history,
-            "unique_blobs": unique_blobs,
-            "total_entries": total_entries,
-            "arm_counts": arm_counts,
-            "db_bytes": db_bytes,
-        }))
-      PY
-
-      SQLITE_CLUSTERS_PY = <<~PY
-        import json, sqlite3, sys
-        db_path = sys.argv[1]
-        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
-        conn.row_factory = sqlite3.Row
-
-        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        if "clusters" not in tables:
-            conn.close()
-            print("[]")
-            sys.exit(0)
-
-        def to_hex(val):
-            if val is None:
-                return None
-            if isinstance(val, (bytes, bytearray, memoryview)):
-                return bytes(val).hex()
-            return str(val)
-
-        rows = []
-        for r in conn.execute(
-            """
-            SELECT id, signature, bucket, first_build_id, last_build_id, fixed_build_id,
-                   first_seen_at, last_seen_at, count, smallest_sha256, smallest_len,
-                   minimized_sha256, status, sample_output
-            FROM clusters
-            ORDER BY CASE WHEN status = 'open' THEN 0 ELSE 1 END, count DESC, id ASC
-            """
-        ):
-            rows.append({
-                "id": int(r["id"]),
-                "signature": r["signature"] or "",
-                "bucket": r["bucket"],
-                "first_build_id": int(r["first_build_id"]) if r["first_build_id"] is not None else None,
-                "last_build_id": int(r["last_build_id"]) if r["last_build_id"] is not None else None,
-                "fixed_build_id": int(r["fixed_build_id"]) if r["fixed_build_id"] is not None else None,
-                "first_seen_at": int(r["first_seen_at"] or 0),
-                "last_seen_at": int(r["last_seen_at"] or 0),
-                "count": int(r["count"] or 0),
-                "smallest_sha256": to_hex(r["smallest_sha256"]),
-                "smallest_len": int(r["smallest_len"]) if r["smallest_len"] is not None else None,
-                "minimized_sha256": to_hex(r["minimized_sha256"]),
-                "status": r["status"] or "open",
-                "sample_output": r["sample_output"],
-            })
-
-        conn.close()
-        print(json.dumps(rows))
-      PY
-
       module_function
 
-      def query_db(db_path)
-        out, err, st = Open3.capture3("python3", "-c", SQLITE_QUERY_PY, db_path)
-        raise StatsIngest::InputError, "Failed to query LibAFL corpus.db (#{db_path}): #{err.strip}" unless st.success?
+      def open_readonly(db_path)
+        db = SQLite3::Database.new(db_path, readonly: true, results_as_hash: true)
+        db.busy_timeout = 15_000
+        yield db
+      ensure
+        db&.close
+      end
 
-        JSON.parse(out)
+      def blob_to_hex(val)
+        return nil if val.nil?
+
+        val.encoding == Encoding::BINARY ? val.unpack1("H*") : val.to_s
+      end
+
+      def query_db(db_path)
+        open_readonly(db_path) do |db|
+          tables = db.execute("SELECT name FROM sqlite_master WHERE type='table'").to_h { |r| [r["name"], true] }
+
+          workers = []
+          if tables["worker_stats"]
+            cols = db.execute("PRAGMA table_info(worker_stats)").to_h { |r| [r["name"], true] }
+            has_st = cols["start_time"]
+            has_ms = cols["map_size"]
+            has_rss = cols["rss_kb"]
+            db.execute("SELECT * FROM worker_stats ORDER BY worker ASC").each do |r|
+              workers << {
+                "worker" => r["worker"],
+                "start_time" => has_st && !r["start_time"].nil? ? r["start_time"].to_i : 0,
+                "map_size" => has_ms && !r["map_size"].nil? ? r["map_size"].to_i : 0,
+                "execs" => r["execs"].to_i,
+                "execs_per_sec" => r["execs_per_sec"].to_f,
+                "corpus_count" => r["corpus_count"].to_i,
+                "edges" => r["edges"].to_i,
+                "crashes" => r["crashes"].to_i,
+                "timeouts" => r["timeouts"].to_i,
+                "stability" => r["stability"].nil? ? nil : r["stability"].to_f,
+                "rss_kb" => has_rss && !r["rss_kb"].nil? ? r["rss_kb"].to_i : 0,
+                "updated_at" => r["updated_at"].to_i
+              }
+            end
+          end
+
+          history = {}
+          if tables["stats_history"]
+            db.execute(
+              "SELECT ts, worker, execs, execs_per_sec, corpus_count, edges, crashes, timeouts " \
+              "FROM stats_history ORDER BY worker ASC, ts ASC"
+            ).each do |r|
+              (history[r["worker"]] ||= []) << {
+                "ts" => r["ts"].to_i,
+                "execs" => r["execs"].to_i,
+                "execs_per_sec" => r["execs_per_sec"].to_f,
+                "corpus_count" => r["corpus_count"].to_i,
+                "edges" => r["edges"].to_i,
+                "crashes" => r["crashes"].to_i,
+                "timeouts" => r["timeouts"].to_i
+              }
+            end
+          end
+
+          unique_blobs = tables["blobs"] ? db.get_first_value("SELECT COUNT(*) FROM blobs").to_i : 0
+          total_entries = 0
+          arm_counts = {}
+          if tables["entries"]
+            total_entries = db.get_first_value("SELECT COUNT(*) FROM entries").to_i
+            db.execute(
+              "SELECT arm, COUNT(*) AS cnt FROM entries WHERE arm IS NOT NULL GROUP BY arm ORDER BY arm ASC"
+            ).each do |r|
+              arm_counts[r["arm"].to_s] = r["cnt"].to_i
+            end
+          end
+
+          db_bytes = ["", "-wal", "-shm"].sum do |suffix|
+            p = "#{db_path}#{suffix}"
+            File.file?(p) ? File.size(p) : 0
+          end
+
+          {
+            "workers" => workers,
+            "history" => history,
+            "unique_blobs" => unique_blobs,
+            "total_entries" => total_entries,
+            "arm_counts" => arm_counts,
+            "db_bytes" => db_bytes
+          }
+        end
+      rescue SQLite3::Exception => e
+        raise StatsIngest::InputError, "Failed to query LibAFL corpus.db (#{db_path}): #{e.message}"
       end
 
       def clusters_summary(fuzz_dir)
         db_path = StatsProvider.corpus_db_for(fuzz_dir)
         return [] unless db_path
 
-        out, err, st = Open3.capture3("python3", "-c", SQLITE_CLUSTERS_PY, db_path)
-        raise StatsIngest::InputError, "Failed to query clusters from corpus.db (#{db_path}): #{err.strip}" unless st.success?
+        open_readonly(db_path) do |db|
+          tables = db.execute("SELECT name FROM sqlite_master WHERE type='table'").to_h { |r| [r["name"], true] }
+          return [] unless tables["clusters"]
 
-        JSON.parse(out).map do |r|
-          {
-            id: r["id"].to_i,
-            signature: r["signature"].to_s,
-            bucket: r["bucket"],
-            first_build_id: r["first_build_id"]&.to_i,
-            last_build_id: r["last_build_id"]&.to_i,
-            fixed_build_id: r["fixed_build_id"]&.to_i,
-            first_seen_at: r["first_seen_at"].to_i,
-            last_seen_at: r["last_seen_at"].to_i,
-            count: r["count"].to_i,
-            smallest_sha256: r["smallest_sha256"],
-            smallest_len: r["smallest_len"]&.to_i,
-            minimized_sha256: r["minimized_sha256"],
-            status: r["status"].to_s,
-            sample_output: r["sample_output"]
-          }
+          sql = <<~SQL
+            SELECT id, signature, bucket, first_build_id, last_build_id, fixed_build_id,
+                   first_seen_at, last_seen_at, count, smallest_sha256, smallest_len,
+                   minimized_sha256, status, sample_output
+            FROM clusters
+            ORDER BY CASE WHEN status = 'open' THEN 0 ELSE 1 END, count DESC, id ASC
+          SQL
+
+          db.execute(sql).map do |r|
+            {
+              id: r["id"].to_i,
+              signature: r["signature"].to_s,
+              bucket: r["bucket"],
+              first_build_id: r["first_build_id"]&.to_i,
+              last_build_id: r["last_build_id"]&.to_i,
+              fixed_build_id: r["fixed_build_id"]&.to_i,
+              first_seen_at: r["first_seen_at"].to_i,
+              last_seen_at: r["last_seen_at"].to_i,
+              count: r["count"].to_i,
+              smallest_sha256: blob_to_hex(r["smallest_sha256"]),
+              smallest_len: r["smallest_len"]&.to_i,
+              minimized_sha256: blob_to_hex(r["minimized_sha256"]),
+              status: (r["status"] || "open").to_s,
+              sample_output: r["sample_output"]
+            }
+          end
         end
+      rescue SQLite3::Exception => e
+        raise StatsIngest::InputError, "Failed to query clusters from corpus.db (#{db_path}): #{e.message}"
       end
 
       def empty_fleet(db_path: nil, unique_blobs: 0, total_entries: 0, db_bytes: 0, arm_counts: {})

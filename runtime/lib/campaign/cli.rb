@@ -350,8 +350,7 @@ module RubyFuzzer
             raise RubyFuzzer::Campaign::CampaignError, "Container '#{cname}' is not running (check '#{RubyFuzzer::Campaign.script_cli_prefix(ctx)} ps')"
           end
 
-          guest_afl = RubyFuzzer::Campaign.guest_path_for(ctx[:ws][:afl_dir], ctx, ws_key: "dir")
-          exec(*RubyFuzzer::Campaign::ContainerRuntime.exec_cmd(cname, ["ruby", "/ruby-fuzzer/runtime/status.rb", guest_afl], interactive: true, tty: true))
+          exec(*RubyFuzzer::Campaign::ContainerRuntime.exec_cmd(cname, RubyFuzzer::Campaign.attach_tui_cmd(ctx), interactive: true, tty: true))
         when "stop"
           RubyFuzzer::Campaign.stop_campaign!(ctx, cli_opts: opts, dry_run: opts[:dry_run])
           0

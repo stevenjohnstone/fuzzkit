@@ -1,9 +1,11 @@
 # frozen_string_literal: true
 
 require "minitest/autorun"
+require "digest"
 require "fileutils"
 require "json"
 require "open3"
+require "sqlite3"
 require "tmpdir"
 
 require_relative "../bin/stability_check"
@@ -105,68 +107,63 @@ class BinSqliteHelpersTest < Minitest::Test
   SQL
 
   def seed_corpus_db(db_path, rows)
-    py = <<~PY
-      import base64, hashlib, json, sqlite3, sys
-      db_path = sys.argv[1]
-      schema = sys.argv[2]
-      rows = json.load(sys.stdin)
-      conn = sqlite3.connect(db_path)
-      conn.executescript(schema)
-      for r in rows:
-          data = base64.b64decode(r["data_b64"])
-          h = hashlib.sha256(data).digest()
-          conn.execute(
-              "INSERT OR IGNORE INTO blobs (sha256, len, data) VALUES (?, ?, ?)",
-              (h, len(data), data),
+    db = SQLite3::Database.new(db_path)
+    db.execute_batch(STORE_SCHEMA_SQL)
+    db.transaction do
+      rows.each do |r|
+        data = r.fetch("data").b
+        h = SQLite3::Blob.new(Digest::SHA256.digest(data))
+        db.execute(
+          "INSERT OR IGNORE INTO blobs (sha256, len, data) VALUES (?, ?, ?)",
+          [h, data.bytesize, SQLite3::Blob.new(data)]
+        )
+        if r["crash"]
+          db.execute(
+            <<~SQL,
+              INSERT INTO crashes
+                  (sha256, worker, fuzzer, sync_group, created_at, state, exit_signal)
+              VALUES (?, ?, ?, ?, ?, ?, ?)
+            SQL
+            [
+              h,
+              r["worker"],
+              r.fetch("fuzzer", ""),
+              r.fetch("sync_group", "afl"),
+              r.fetch("created_at", 1_700_000_000),
+              r.fetch("state", "new"),
+              r.fetch("exit_signal", 11)
+            ]
           )
-          if r.get("crash"):
-              conn.execute(
-                  """
-                  INSERT INTO crashes
-                      (sha256, worker, fuzzer, sync_group, created_at, state, exit_signal)
-                  VALUES (?, ?, ?, ?, ?, ?, ?)
-                  """,
-                  (
-                      h,
-                      r["worker"],
-                      r.get("fuzzer", ""),
-                      r.get("sync_group", "afl"),
-                      r.get("created_at", 1_700_000_000),
-                      r.get("state", "new"),
-                      r.get("exit_signal", 11),
-                  ),
-              )
-          else:
-              conn.execute(
-                  """
-                  INSERT INTO entries
-                      (sha256, worker, fuzzer, sync_group, build_id, parent_id, created_at, exec_us, bitmap_cnt, arm,
-                       trace_hash, unstable_edges, unstable_edge_ids, quarantined)
-                  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                  """,
-                  (
-                      h,
-                      r["worker"],
-                      r.get("fuzzer", ""),
-                      r.get("sync_group", "afl"),
-                      r.get("build_id"),
-                      r.get("parent_id"),
-                      r.get("created_at", 1_700_000_000),
-                      r.get("exec_us", 100),
-                      r.get("bitmap_cnt"),
-                      r.get("arm"),
-                      r.get("trace_hash"),
-                      r.get("unstable_edges", 0),
-                      r.get("unstable_edge_ids"),
-                      1 if r.get("quarantined") else 0,
-                  ),
-              )
-      conn.commit()
-      conn.close()
-    PY
-    payload = rows.map { |r| r.merge("data_b64" => [r.fetch("data")].pack("m0")) }
-    _out, err, status = Open3.capture3("python3", "-c", py, db_path, STORE_SCHEMA_SQL, stdin_data: JSON.generate(payload))
-    assert status.success?, "Failed to seed corpus.db: #{err}"
+        else
+          db.execute(
+            <<~SQL,
+              INSERT INTO entries
+                  (sha256, worker, fuzzer, sync_group, build_id, parent_id, created_at, exec_us, bitmap_cnt, arm,
+                   trace_hash, unstable_edges, unstable_edge_ids, quarantined)
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            SQL
+            [
+              h,
+              r["worker"],
+              r.fetch("fuzzer", ""),
+              r.fetch("sync_group", "afl"),
+              r["build_id"],
+              r["parent_id"],
+              r.fetch("created_at", 1_700_000_000),
+              r.fetch("exec_us", 100),
+              r["bitmap_cnt"],
+              r["arm"],
+              r["trace_hash"],
+              r.fetch("unstable_edges", 0),
+              r["unstable_edge_ids"],
+              r["quarantined"] ? 1 : 0
+            ]
+          )
+        end
+      end
+    end
+  ensure
+    db&.close
   end
 
   def write_topology(ws, workers:)
